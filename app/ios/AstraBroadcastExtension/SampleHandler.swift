@@ -144,21 +144,25 @@ final class SampleHandler: RPBroadcastSampleHandler {
     pipelineQueue.async { [weak self] in
       guard let self = self, !self.isBroadcastStopped() else { return }
 
-      guard let cfg = self.fetchLocalBroadcastConfig() else {
-        self.failBroadcast("请先在 AstraCast 房间内点击「开启屏幕投映」，再开始直播。")
+      let cfgResult = self.fetchLocalBroadcastConfig()
+      switch cfgResult {
+      case .failure(.message(let reason)):
+        self.failBroadcast("请先在 AstraCast 房间内点击「开启屏幕投映」，再开始直播。（详情：\(reason)）")
         return
-      }
-      self.config = cfg
-      self.targetFps = max(15, min(60, cfg.fps))
-      self.currentBitrateKbps = max(800, min(20000, cfg.bitrateKbps))
-      self.maxLongEdge = max(640, min(1920, max(cfg.width, cfg.height)))
+      case .success(let cfg):
+        self.config = cfg
+        self.targetFps = max(15, min(60, cfg.fps))
+        self.currentBitrateKbps = max(800, min(20000, cfg.bitrateKbps))
+        self.maxLongEdge = max(640, min(1920, max(cfg.width, cfg.height)))
 
-      guard self.connectIngestServer(host: cfg.host, port: cfg.port, token: cfg.token) else {
-        self.failBroadcast("无法连接到 AstraCast 主机推流端口 (\(cfg.host):\(cfg.port))，请确认网络或 ZeroTier 已连接。")
-        return
-      }
+        let connRes = self.connectIngestServer(host: cfg.host, port: cfg.port, token: cfg.token)
+        guard connRes.ok else {
+          self.failBroadcast("无法连接到 AstraCast 主机推流端口 (\(cfg.host):\(cfg.port)，errno=\(connRes.err))，请确认电脑已启动最新版 AstraCast 且防火墙已放行 7789 端口。")
+          return
+        }
 
-      self.startControlReader()
+        self.startControlReader()
+      }
     }
   }
 
@@ -502,25 +506,37 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
   // MARK: - Loopback Config Handshake (127.0.0.1:47891, Zero App Group)
 
-  private func fetchLocalBroadcastConfig() -> BroadcastConfig? {
+  private enum ConfigFetchError: Error {
+    case message(String)
+  }
+
+  private func fetchLocalBroadcastConfig() -> Result<BroadcastConfig, ConfigFetchError> {
+    var lastReason = "未连接"
     for _ in 0..<8 {
-      if isBroadcastStopped() { return nil }
-      if let cfg = fetchLocalBroadcastConfigOnce() {
-        return cfg
+      if isBroadcastStopped() { return .failure(.message("已停止")) }
+      switch fetchLocalBroadcastConfigOnce() {
+      case .success(let cfg):
+        return .success(cfg)
+      case .failure(.message(let reason)):
+        lastReason = reason
       }
       Thread.sleep(forTimeInterval: 0.2)
     }
-    return nil
+    return .failure(.message(lastReason))
   }
 
-  private func fetchLocalBroadcastConfigOnce() -> BroadcastConfig? {
-    let fd = openTcpSocket(host: localConfigHost, port: Int(localConfigPort), timeoutMs: 1200)
-    guard fd >= 0 else { return nil }
+  private func fetchLocalBroadcastConfigOnce() -> Result<BroadcastConfig, ConfigFetchError> {
+    let opened = openTcpSocket(host: localConfigHost, port: Int(localConfigPort), timeoutMs: 1200)
+    guard opened.fd >= 0 else {
+      return .failure(.message("本地握手连接失败 errno=\(opened.err)"))
+    }
+    let fd = opened.fd
     defer { Darwin.close(fd) }
 
-    let req = "GET /config HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    // Use HTTP/1.0 so the server never wraps the JSON body in HTTP/1.1 chunked framing.
+    let req = "GET /config HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
     guard let reqData = req.data(using: .utf8), writeAll(fd: fd, data: reqData) else {
-      return nil
+      return .failure(.message("本地握手发送请求失败"))
     }
 
     var response = Data()
@@ -530,25 +546,45 @@ final class SampleHandler: RPBroadcastSampleHandler {
       if n > 0 {
         response.append(buf, count: n)
         if response.count > 65536 { break }
+      } else if n < 0 && errno == EINTR {
+        continue
       } else {
         break
       }
     }
 
+    guard !response.isEmpty else {
+      return .failure(.message("本地握手未收到响应数据"))
+    }
     guard let sep = "\r\n\r\n".data(using: .utf8),
           let range = response.range(of: sep) else {
-      return nil
+      return .failure(.message("本地握手响应头不完整(len=\(response.count))"))
     }
-    let body = response.subdata(in: range.upperBound..<response.endIndex)
-    return try? JSONDecoder().decode(BroadcastConfig.self, from: body)
+
+    let rawBody = response.subdata(in: range.upperBound..<response.endIndex)
+    // Defensively extract the exact JSON object between the first '{' and last '}'
+    // so even chunked prefixes/trailers or whitespace can never break decoding.
+    guard let firstBrace = rawBody.firstIndex(of: 0x7B),
+          let lastBrace = rawBody.lastIndex(of: 0x7D),
+          firstBrace <= lastBrace else {
+      return .failure(.message("未在配置响应中找到 JSON(bodyLen=\(rawBody.count))"))
+    }
+    let jsonBody = rawBody.subdata(in: firstBrace...lastBrace)
+    do {
+      let cfg = try JSONDecoder().decode(BroadcastConfig.self, from: jsonBody)
+      return .success(cfg)
+    } catch {
+      return .failure(.message("配置 JSON 解析失败"))
+    }
   }
 
   // MARK: - "ASTR" Binary TCP Ingest Protocol
 
-  private func connectIngestServer(host: String, port: Int, token: String) -> Bool {
+  private func connectIngestServer(host: String, port: Int, token: String) -> (ok: Bool, err: Int32) {
     closeSocket()
-    let fd = openTcpSocket(host: host, port: port, timeoutMs: 8000)
-    guard fd >= 0 else { return false }
+    let opened = openTcpSocket(host: host, port: port, timeoutMs: 8000)
+    guard opened.fd >= 0 else { return (false, opened.err) }
+    let fd = opened.fd
 
     var noDelay: Int32 = 1
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
@@ -567,14 +603,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
     handshake.append(contentsOf: tokenBytes)
 
     guard writeAll(fd: fd, data: handshake) else {
+      let err = errno
       Darwin.close(fd)
-      return false
+      return (false, err)
     }
 
     sendLock.lock()
     socketFD = fd
     sendLock.unlock()
-    return true
+    return (true, 0)
   }
 
   private func sendAstrFrame(payload: Data, isKeyframe: Bool, durationUs: UInt32) -> Bool {
@@ -633,7 +670,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
   }
 
-  private func openTcpSocket(host: String, port: Int, timeoutMs: Int32) -> Int32 {
+  private func openTcpSocket(host: String, port: Int, timeoutMs: Int32) -> (fd: Int32, err: Int32) {
     var hints = addrinfo()
     hints.ai_family = AF_UNSPEC
     hints.ai_socktype = SOCK_STREAM
@@ -641,11 +678,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     var res: UnsafeMutablePointer<addrinfo>?
     let portStr = String(port)
-    guard getaddrinfo(host, portStr, &hints, &res) == 0, let firstAddr = res else {
-      return -1
+    let gai = getaddrinfo(host, portStr, &hints, &res)
+    guard gai == 0, let firstAddr = res else {
+      return (-1, gai)
     }
     defer { freeaddrinfo(firstAddr) }
 
+    var lastErr: Int32 = -1
     var ptr: UnsafeMutablePointer<addrinfo>? = firstAddr
     while let ai = ptr {
       let fd = Darwin.socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
@@ -658,14 +697,26 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let rc = Darwin.connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen)
         var connected = (rc == 0)
-        if !connected && errno == EINPROGRESS {
-          var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-          if poll(&pfd, 1, timeoutMs) > 0 {
-            var soErr: Int32 = 0
-            var soLen = socklen_t(MemoryLayout<Int32>.size)
-            if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0 {
-              connected = true
+        if !connected {
+          let connectErr = errno
+          if connectErr == EINPROGRESS {
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let pr = poll(&pfd, 1, timeoutMs)
+            if pr > 0 {
+              var soErr: Int32 = 0
+              var soLen = socklen_t(MemoryLayout<Int32>.size)
+              if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0 {
+                connected = true
+              } else {
+                lastErr = soErr
+              }
+            } else if pr == 0 {
+              lastErr = ETIMEDOUT
+            } else {
+              lastErr = errno
             }
+          } else {
+            lastErr = connectErr
           }
         }
         if connected {
@@ -674,13 +725,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
             var rcvTimeout = timeval(tv_sec: 2, tv_usec: 0)
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
           }
-          return fd
+          return (fd, 0)
         }
         Darwin.close(fd)
+      } else {
+        lastErr = errno
       }
       ptr = ai.pointee.ai_next
     }
-    return -1
+    return (-1, lastErr)
   }
 
   private func writeAll(fd: Int32, data: Data) -> Bool {

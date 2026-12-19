@@ -6,7 +6,7 @@ import 'package:astracast/core/native_bridge/ios_broadcast_config_server.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('IosBroadcastConfigServer serves JSON config on loopback and notifies callback', () async {
+  test('IosBroadcastConfigServer serves non-chunked raw JSON on loopback for POSIX iOS client', () async {
     final srv = IosBroadcastConfigServer();
     final fetched = Completer<void>();
 
@@ -27,14 +27,25 @@ void main() {
     expect(srv.isRunning, isTrue);
     expect(srv.boundPort, greaterThan(0));
 
-    final client = HttpClient();
+    // Test with a RAW TCP socket just like SampleHandler.swift uses on iOS!
+    final sock = await Socket.connect('127.0.0.1', srv.boundPort);
     try {
-      final req = await client.get('127.0.0.1', srv.boundPort, '/config');
-      final resp = await req.close();
-      expect(resp.statusCode, HttpStatus.ok);
-      final body = await resp.transform(utf8.decoder).join();
-      final decoded = jsonDecode(body) as Map<String, dynamic>;
+      sock.write('GET /config HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n');
+      await sock.flush();
+      final bytes = await sock.fold<List<int>>(<int>[], (acc, chunk) => acc..addAll(chunk));
+      final raw = utf8.decode(bytes);
+      final sepIdx = raw.indexOf('\r\n\r\n');
+      expect(sepIdx, greaterThan(0));
 
+      final headers = raw.substring(0, sepIdx).toLowerCase();
+      expect(headers.contains('transfer-encoding: chunked'), isFalse);
+      expect(headers.contains('content-length:'), isTrue);
+
+      final rawBody = raw.substring(sepIdx + 4);
+      expect(rawBody.startsWith('{'), isTrue);
+      expect(rawBody.endsWith('}'), isTrue);
+
+      final decoded = jsonDecode(rawBody) as Map<String, dynamic>;
       expect(decoded['host'], '10.147.20.5');
       expect(decoded['port'], 7789);
       expect(decoded['token'], 'abcdef0123456789abcdef0123456789');
@@ -42,10 +53,11 @@ void main() {
       expect(decoded['height'], 1080);
       expect(decoded['fps'], 60);
       expect(decoded['bitrateKbps'], 8000);
+
       await fetched.future.timeout(const Duration(seconds: 2));
       expect(fetched.isCompleted, isTrue);
     } finally {
-      client.close(force: true);
+      sock.destroy();
       await srv.stop();
     }
 
