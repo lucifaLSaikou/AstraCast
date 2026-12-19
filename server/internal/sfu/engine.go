@@ -96,24 +96,26 @@ func NewEngine(cfg Config) (*Engine, error) {
 
 // Stream holds a single published screen share and fans out packets to any number of subscribers.
 type Stream struct {
-	ID            string
-	Mode          string // "webrtc" | "native_ingest"
-	Codec         string
-	OnRequestIDR  func() // optional hook notified when a keyframe is requested
-	OnViewerCount func(count int)
+	ID               string
+	Mode             string // "webrtc" | "native_ingest"
+	Codec            string
+	OnRequestIDR     func() // optional hook notified when a keyframe is requested
+	OnSuggestBitrate func(kbps uint32)
+	OnViewerCount    func(count int)
 
-	mu            sync.RWMutex
-	closed        bool
-	pubPC         *webrtc.PeerConnection
-	pubSSRC       webrtc.SSRC
-	rtpTrack      *webrtc.TrackLocalStaticRTP
-	sampleTrack   *webrtc.TrackLocalStaticSample
-	trackReadyCh  chan struct{}
-	trackReadySet bool
-	subscribers   map[string]*subscriberSession // peerID -> session
-	lastPLI       time.Time
-	lastREMB      time.Time
-	cachedConfig  []byte // cached Annex-B SPS/PPS for native_ingest
+	mu             sync.RWMutex
+	closed         bool
+	pubPC          *webrtc.PeerConnection
+	pubSSRC        webrtc.SSRC
+	rtpTrack       *webrtc.TrackLocalStaticRTP
+	sampleTrack    *webrtc.TrackLocalStaticSample
+	trackReadyCh   chan struct{}
+	trackReadySet  bool
+	subscribers    map[string]*subscriberSession // peerID -> session
+	lastPLI        time.Time
+	lastREMB       time.Time
+	cachedConfig   []byte // cached Annex-B SPS/PPS for native_ingest
+	cachedKeyframe []byte // cached latest SPS+PPS+IDR for instant first frame on static screens
 }
 
 type subscriberSession struct {
@@ -202,7 +204,14 @@ func (s *Stream) ViewerCount() int {
 	return len(s.subscribers)
 }
 
-// WriteNativeFrame pushes an Annex-B H.264 encoded frame from Windows native hardware encoder directly to all subscribers.
+// SetBitrateCallback sets a callback invoked when viewers report REMB bandwidth estimates.
+func (s *Stream) SetBitrateCallback(cb func(kbps uint32)) {
+	s.mu.Lock()
+	s.OnSuggestBitrate = cb
+	s.mu.Unlock()
+}
+
+// WriteNativeFrame pushes an Annex-B H.264 encoded frame from native hardware encoder directly to all subscribers.
 func (s *Stream) WriteNativeFrame(frame ingest.EncodedFrame) {
 	s.mu.Lock()
 	if s.closed || s.sampleTrack == nil {
@@ -219,6 +228,9 @@ func (s *Stream) WriteNativeFrame(frame ingest.EncodedFrame) {
 		merged = append(merged, data...)
 		data = merged
 	}
+	if frame.IsKeyframe && len(data) > 0 {
+		s.cachedKeyframe = append(s.cachedKeyframe[:0], data...)
+	}
 	track := s.sampleTrack
 	s.mu.Unlock()
 
@@ -228,6 +240,25 @@ func (s *Stream) WriteNativeFrame(frame ingest.EncodedFrame) {
 	}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		log.Printf("[sfu] stream %s write sample error: %v", s.ID, err)
 	}
+}
+
+// ReplayCachedKeyframe writes the most recent Annex-B IDR frame to native sampleTrack
+// so late-joining viewers get an instant picture even if an iOS screen is completely static.
+func (s *Stream) ReplayCachedKeyframe() {
+	s.mu.RLock()
+	if s.closed || s.sampleTrack == nil || len(s.cachedKeyframe) == 0 {
+		s.mu.RUnlock()
+		return
+	}
+	kf := make([]byte, len(s.cachedKeyframe))
+	copy(kf, s.cachedKeyframe)
+	track := s.sampleTrack
+	s.mu.RUnlock()
+
+	_ = track.WriteSample(media.Sample{
+		Data:     kf,
+		Duration: time.Second / 30,
+	})
 }
 
 // HandlePublisherOffer establishes the WebRTC ingestion PeerConnection for a WebRTC publisher (Android / iOS / Windows).
@@ -435,7 +466,8 @@ func (e *Engine) CreateSubscriberOffer(
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		if state == webrtc.PeerConnectionStateConnected {
-			// Immediately trigger an IDR keyframe so the viewer gets sub-500ms first frame!
+			// Immediately trigger an IDR keyframe and replay any cached native IDR for sub-200ms first frame!
+			s.ReplayCachedKeyframe()
 			s.RequestKeyframe()
 		} else if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
 			s.RemoveSubscriber(viewerPeerID)
@@ -578,19 +610,23 @@ func (s *Stream) ForwardBitrateEstimate(bitrateBps uint64) {
 	s.lastREMB = time.Now()
 	pubPC := s.pubPC
 	ssrc := s.pubSSRC
+	onBitrate := s.OnSuggestBitrate
 	s.mu.Unlock()
 
+	// Clamp minimum floor to 300 kbps so video stays alive under severe congestion.
+	if bitrateBps < 300_000 {
+		bitrateBps = 300_000
+	}
 	if pubPC != nil && ssrc != 0 {
-		// Clamp minimum floor to 300 kbps so video stays alive under severe congestion.
-		if bitrateBps < 300_000 {
-			bitrateBps = 300_000
-		}
 		_ = pubPC.WriteRTCP([]rtcp.Packet{
 			&rtcp.ReceiverEstimatedMaximumBitrate{
 				Bitrate: float32(bitrateBps),
 				SSRCs:   []uint32{uint32(ssrc)},
 			},
 		})
+	}
+	if onBitrate != nil {
+		onBitrate(uint32(bitrateBps / 1000))
 	}
 }
 

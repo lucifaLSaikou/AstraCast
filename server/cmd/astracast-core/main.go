@@ -33,7 +33,8 @@ func main() {
 	turnPass := flag.String("turn-pass", "", "optional TURN credential")
 	discoveryPort := flag.Int("discovery-port", discovery.DefaultDiscoveryPort, "LAN UDP discovery broadcast port")
 	noDiscovery := flag.Bool("no-discovery", false, "disable LAN UDP room discovery broadcaster")
-	enableIngest := flag.Bool("native-ingest", true, "enable local loopback native hardware encoder ingest TCP listener")
+	enableIngest := flag.Bool("native-ingest", true, "enable native hardware encoder ingest TCP listener (Windows NVENC & iOS ReplayKit)")
+	ingestAddr := flag.String("ingest-addr", "", "optional TCP listen address for native ingest (default 0.0.0.0:7789 with ephemeral fallback)")
 	flag.Parse()
 
 	if *mode == "edge-push" {
@@ -88,13 +89,23 @@ func main() {
 	}
 
 	var ingestSrv *ingest.Server
+	ingestPort := 0
 	if *enableIngest {
-		ingestSrv, err = ingest.NewServer()
+		listenAddr := strings.TrimSpace(*ingestAddr)
+		if listenAddr != "" {
+			ingestSrv, err = ingest.NewServerWithAddr(listenAddr)
+		} else {
+			ingestSrv, err = ingest.NewServerWithAddr("0.0.0.0:7789")
+			if err != nil {
+				ingestSrv, err = ingest.NewServerWithAddr("0.0.0.0:0")
+			}
+		}
 		if err != nil {
-			log.Fatalf("[astracast-core] failed to start local ingest server: %v", err)
+			log.Fatalf("[astracast-core] failed to start native ingest server: %v", err)
 		}
 		defer ingestSrv.Close()
-		log.Printf("[astracast-core] native hardware ingest listening on %s", ingestSrv.Addr())
+		ingestPort = ingestSrv.Port()
+		log.Printf("[astracast-core] native hardware ingest listening on %s (port=%d)", ingestSrv.Addr(), ingestPort)
 	}
 
 	hub := signaling.NewHub(signaling.HubConfig{
@@ -129,7 +140,7 @@ func main() {
 		log.Printf("[astracast-core] v%s running in %s mode on %s (LAN IPs: %v)",
 			signaling.Version, *mode, ln.Addr().String(), discovery.LocalIPv4List())
 		// Emit structured ready line for embedded Windows host launcher parsing.
-		fmt.Printf("ASTRACAST_READY port=%d mode=%s\n", boundPort, *mode)
+		fmt.Printf("ASTRACAST_READY port=%d mode=%s ingestPort=%d\n", boundPort, *mode, ingestPort)
 		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("[astracast-core] serve error: %v", err)
 		}

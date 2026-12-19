@@ -1,39 +1,180 @@
-import CoreImage
 import CoreMedia
+import CoreVideo
 import Foundation
+import ImageIO
 import ReplayKit
 import VideoToolbox
 
-/// Memory-budgeted (<25 MB) ReplayKit Broadcast Upload Extension for AstraCast iOS.
-///
-/// Relays compressed video frames from iOS system screen capture over the shared
-/// App Group Unix Domain Socket (`rtc_SSFD`) into the main Flutter WebRTC publisher,
-/// where hardware VideoToolbox H.264 delivers smooth 1080p60 screen sharing.
-final class SampleHandler: RPBroadcastSampleHandler {
-  private let appGroupId = "group.com.astracast.shared"
-  private let socketFileName = "rtc_SSFD"
-  private let stopNotificationName = "com.astracast.broadcast.stop"
+private struct BroadcastConfig: Decodable {
+  let host: String
+  let port: Int
+  let token: String
+  let width: Int
+  let height: Int
+  let fps: Int
+  let bitrateKbps: Int
+}
 
+@available(iOS 16.0, *)
+private final class HardwarePixelRotator {
+  private var session: VTPixelRotationSession?
+  private var currentAngle: Int = -1
+  private var dstBuffer: CVPixelBuffer?
+  private var dstWidth: Int = 0
+  private var dstHeight: Int = 0
+  private var dstFormat: OSType = 0
+
+  func rotate(_ src: CVPixelBuffer, angle: Int) -> CVPixelBuffer? {
+    guard angle == 90 || angle == 180 || angle == 270 else { return src }
+
+    if session == nil {
+      var created: VTPixelRotationSession?
+      guard VTPixelRotationSessionCreate(kCFAllocatorDefault, &created) == noErr,
+            let s = created else {
+        return src
+      }
+      session = s
+      currentAngle = -1
+    }
+    guard let rotSess = session else { return src }
+
+    if currentAngle != angle {
+      let rotVal: CFString
+      switch angle {
+      case 90: rotVal = kVTRotation_CW90
+      case 180: rotVal = kVTRotation_180
+      default: rotVal = kVTRotation_CCW90
+      }
+      VTSessionSetProperty(rotSess, key: kVTPixelRotationPropertyKey_Rotation, value: rotVal)
+      currentAngle = angle
+    }
+
+    let srcW = CVPixelBufferGetWidth(src)
+    let srcH = CVPixelBufferGetHeight(src)
+    let targetW = (angle == 90 || angle == 270) ? srcH : srcW
+    let targetH = (angle == 90 || angle == 270) ? srcW : srcH
+    let fmt = CVPixelBufferGetPixelFormatType(src)
+
+    if dstBuffer == nil || dstWidth != targetW || dstHeight != targetH || dstFormat != fmt {
+      dstBuffer = nil
+      var outBuf: CVPixelBuffer?
+      let attrs: [CFString: Any] = [
+        kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+      ]
+      let status = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        targetW,
+        targetH,
+        fmt,
+        attrs as CFDictionary,
+        &outBuf
+      )
+      guard status == kCVReturnSuccess, let createdBuf = outBuf else {
+        return src
+      }
+      dstBuffer = createdBuf
+      dstWidth = targetW
+      dstHeight = targetH
+      dstFormat = fmt
+    }
+
+    guard let dst = dstBuffer else { return src }
+    let status = VTPixelRotationSessionRotateImage(rotSess, src, dst)
+    return status == noErr ? dst : src
+  }
+
+  func invalidate() {
+    if let s = session {
+      VTPixelRotationSessionInvalidate(s)
+      session = nil
+    }
+    dstBuffer = nil
+    dstWidth = 0
+    dstHeight = 0
+    currentAngle = -1
+  }
+
+  deinit {
+    invalidate()
+  }
+}
+
+/// Zero-App-Group, ultra-low-memory (<25 MB) ReplayKit Broadcast Upload Extension for AstraCast.
+///
+/// 1. Fetches one-time stream config from foreground host app via loopback `127.0.0.1:47891/config`
+///    (zero App Group entitlement -> installs cleanly with Free Apple ID sideloading).
+/// 2. Hardware-encodes ReplayKit frames via Apple VideoToolbox H.264 (with iOS 16+ hardware
+///    VTPixelRotationSession so landscape games render upright on Windows/Android/iOS).
+/// 3. Streams Annex-B H.264 frames directly over TCP ("ASTR" 16-byte protocol) to `astracast-core`
+///    (ZeroTier / LAN / Cloud Relay), keeping the stream alive even when switching to heavy 3D games.
+final class SampleHandler: RPBroadcastSampleHandler {
+  private let stopNotificationName = "com.astracast.broadcast.stop"
+  private let localConfigHost = "127.0.0.1"
+  private let localConfigPort: UInt16 = 47891
+
+  private let pipelineQueue = DispatchQueue(label: "com.astracast.broadcast.pipeline", qos: .userInteractive)
+  private let ctrlQueue = DispatchQueue(label: "com.astracast.broadcast.ctrl", qos: .utility)
+
+  private let stateLock = NSLock()
+  private let sendLock = NSLock()
+
+  private var config: BroadcastConfig?
   private var socketFD: Int32 = -1
-  private let ioQueue = DispatchQueue(label: "com.astracast.broadcast.io", qos: .userInteractive)
-  private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-  private var isWriting = false
+  private var _stopped = false
+
+  // VideoToolbox H.264 encoder state (accessed on pipelineQueue)
+  private var compressionSession: VTCompressionSession?
+  private var encodedWidth: Int32 = 0
+  private var encodedHeight: Int32 = 0
+  private var currentBitrateKbps: Int = 8000
+  private var targetFps: Int = 60
+  private var maxLongEdge: Int = 1920
+  private var lastPTS: CMTime = .invalid
+  private var rotatorBox: AnyObject?
+
+  // Dynamic IDR & backpressure state (protected by stateLock)
+  private var forceNextKeyframe = true
+  private var inFlightFrames = 0
+  private let maxInFlightFrames = 2
+  private var lastEncodedUptime: TimeInterval = 0
 
   override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
     registerStopObserver()
-    ioQueue.async { [weak self] in
-      self?.connectToHostAppSocket()
+
+    pipelineQueue.async { [weak self] in
+      guard let self = self, !self.isBroadcastStopped() else { return }
+
+      guard let cfg = self.fetchLocalBroadcastConfig() else {
+        self.failBroadcast("请先在 AstraCast 房间内点击「开启屏幕投映」，再开始直播。")
+        return
+      }
+      self.config = cfg
+      self.targetFps = max(15, min(60, cfg.fps))
+      self.currentBitrateKbps = max(800, min(20000, cfg.bitrateKbps))
+      self.maxLongEdge = max(640, min(1920, max(cfg.width, cfg.height)))
+
+      guard self.connectIngestServer(host: cfg.host, port: cfg.port, token: cfg.token) else {
+        self.failBroadcast("无法连接到 AstraCast 主机推流端口 (\(cfg.host):\(cfg.port))，请确认网络或 ZeroTier 已连接。")
+        return
+      }
+
+      self.startControlReader()
     }
   }
 
   override func broadcastPaused() {}
 
-  override func broadcastResumed() {}
+  override func broadcastResumed() {
+    requestKeyframe()
+  }
 
   override func broadcastFinished() {
     unregisterStopObserver()
-    ioQueue.sync {
-      self.closeSocket()
+    markStopped()
+    closeSocket()
+    pipelineQueue.sync {
+      self.teardownEncoder()
+      self.teardownRotator()
     }
   }
 
@@ -43,134 +184,587 @@ final class SampleHandler: RPBroadcastSampleHandler {
   ) {
     guard sampleBufferType == .video else { return }
     guard CMSampleBufferIsValid(sampleBuffer) else { return }
+    guard let srcPixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-    // Drop frame immediately if previous frame is still transmitting to protect the 50MB iOS extension limit.
-    if isWriting { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    stateLock.lock()
+    let stopped = _stopped
+    let busy = inFlightFrames >= maxInFlightFrames
+    let minInterval = targetFps >= 60 ? 0.0135 : (0.85 / Double(max(15, targetFps)))
+    let tooSoon = (now - lastEncodedUptime) < minInterval
+    if stopped || busy || tooSoon {
+      stateLock.unlock()
+      return
+    }
+    inFlightFrames += 1
+    lastEncodedUptime = now
+    stateLock.unlock()
 
-    guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-
+    let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
     let orientationNum = CMGetAttachment(
       sampleBuffer,
       key: RPVideoSampleOrientationKey as CFString,
       attachmentModeOut: nil
     ) as? NSNumber
-    let orientation = orientationNum?.uint32Value ?? CGImagePropertyOrientation.up.rawValue
+    let orientation = orientationNum.flatMap { CGImagePropertyOrientation(rawValue: $0.uint32Value) } ?? .up
 
-    // Encode inside tight autoreleasepool so CVPixelBuffer & Data are freed immediately.
-    isWriting = true
-    ioQueue.async { [weak self] in
-      defer { self?.isWriting = false }
-      guard let self = self else { return }
+    // Run synchronously on pipelineQueue so we never retain ReplayKit's small IOSurface pool across callbacks.
+    pipelineQueue.sync {
       autoreleasepool {
-        if self.socketFD < 0 {
-          self.connectToHostAppSocket()
+        if self.isBroadcastStopped() || self.currentSocketFD() < 0 {
+          self.decrementInFlight()
+          return
         }
-        guard self.socketFD >= 0 else { return }
-        self.sendPixelBufferFrame(imageBuffer, orientation: orientation)
+        self.encodeAndSendFrame(srcPixelBuffer, orientation: orientation, pts: pts)
       }
     }
   }
 
-  private func socketPath() -> String? {
-    guard let container = FileManager.default.containerURL(
-      forSecurityApplicationGroupIdentifier: appGroupId
-    ) else {
+  // MARK: - VideoToolbox Hardware H.264 Encoding
+
+  private func encodeAndSendFrame(
+    _ srcBuffer: CVPixelBuffer,
+    orientation: CGImagePropertyOrientation,
+    pts: CMTime
+  ) {
+    let encodeBuffer = rotateIfNeeded(srcBuffer, orientation: orientation) ?? srcBuffer
+    let srcW = CVPixelBufferGetWidth(encodeBuffer)
+    let srcH = CVPixelBufferGetHeight(encodeBuffer)
+    guard srcW > 0 && srcH > 0 else {
+      decrementInFlight()
+      return
+    }
+
+    let (targetW, targetH) = computeTargetDimensions(srcW: srcW, srcH: srcH, maxEdge: maxLongEdge)
+    if compressionSession == nil || encodedWidth != targetW || encodedHeight != targetH {
+      if !configureEncoder(width: targetW, height: targetH) {
+        decrementInFlight()
+        return
+      }
+    }
+
+    guard let session = compressionSession else {
+      decrementInFlight()
+      return
+    }
+
+    var shouldForceIDR = false
+    stateLock.lock()
+    if forceNextKeyframe {
+      shouldForceIDR = true
+      forceNextKeyframe = false
+    }
+    stateLock.unlock()
+
+    let frameProps: CFDictionary? = shouldForceIDR
+      ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any] as CFDictionary)
+      : nil
+
+    var durationUs: UInt32 = UInt32(1_000_000 / max(15, targetFps))
+    if lastPTS.isValid && pts.isValid {
+      let delta = CMTimeGetSeconds(CMTimeSubtract(pts, lastPTS))
+      if delta.isFinite && delta > 0.004 && delta < 0.2 {
+        durationUs = UInt32(delta * 1_000_000.0)
+      }
+    }
+    if pts.isValid {
+      lastPTS = pts
+    }
+
+    let encodePts = pts.isValid
+      ? pts
+      : CMTime(seconds: ProcessInfo.processInfo.systemUptime, preferredTimescale: 90000)
+
+    var infoFlags = VTEncodeInfoFlags()
+    let status = VTCompressionSessionEncodeFrame(
+      session,
+      imageBuffer: encodeBuffer,
+      presentationTimeStamp: encodePts,
+      duration: CMTime(value: Int64(durationUs), timescale: 1_000_000),
+      frameProperties: frameProps,
+      infoFlagsOut: &infoFlags,
+      outputHandler: { [weak self] status, flags, encodedSample in
+        guard let self = self else { return }
+        defer { self.decrementInFlight() }
+        guard status == noErr,
+              !flags.contains(.frameDropped),
+              let sample = encodedSample else {
+          return
+        }
+        autoreleasepool {
+          self.handleEncodedSample(sample, durationUs: durationUs)
+        }
+      }
+    )
+
+    if status != noErr {
+      decrementInFlight()
+      if status == kVTInvalidSessionErr {
+        teardownEncoder()
+      }
+    }
+  }
+
+  private func computeTargetDimensions(srcW: Int, srcH: Int, maxEdge: Int) -> (Int32, Int32) {
+    let longEdge = max(srcW, srcH)
+    let scale = longEdge > maxEdge ? (Double(maxEdge) / Double(longEdge)) : 1.0
+    var w = Int((Double(srcW) * scale).rounded())
+    var h = Int((Double(srcH) * scale).rounded())
+    w = max(160, (w / 2) * 2)
+    h = max(160, (h / 2) * 2)
+    return (Int32(w), Int32(h))
+  }
+
+  private func configureEncoder(width: Int32, height: Int32) -> Bool {
+    teardownEncoder()
+
+    var session: VTCompressionSession?
+    let status = VTCompressionSessionCreate(
+      allocator: kCFAllocatorDefault,
+      width: width,
+      height: height,
+      codecType: kCMVideoCodecType_H264,
+      encoderSpecification: nil,
+      imageBufferAttributes: nil,
+      compressedDataAllocator: nil,
+      outputCallback: nil,
+      refcon: nil,
+      compressionSessionOut: &session
+    )
+    guard status == noErr, let created = session else {
+      return false
+    }
+
+    VTSessionSetProperty(created, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+    VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
+    VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+    VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: (targetFps * 2) as CFNumber)
+    VTSessionSetProperty(created, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 2.0 as CFNumber)
+    VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: targetFps as CFNumber)
+
+    applyEncoderBitrate(created, kbps: currentBitrateKbps)
+    VTCompressionSessionPrepareToEncodeFrames(created)
+
+    compressionSession = created
+    encodedWidth = width
+    encodedHeight = height
+    requestKeyframe()
+    return true
+  }
+
+  private func applyEncoderBitrate(_ session: VTCompressionSession, kbps: Int) {
+    let clampedKbps = max(500, min(20000, kbps))
+    let bps = clampedKbps * 1000
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+    let peakBytesPerSec = Int(Double(bps) / 8.0 * 1.35)
+    let limits: [NSNumber] = [NSNumber(value: peakBytesPerSec), NSNumber(value: 1.0)]
+    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+  }
+
+  private func teardownEncoder() {
+    if let session = compressionSession {
+      VTCompressionSessionInvalidate(session)
+      compressionSession = nil
+    }
+    encodedWidth = 0
+    encodedHeight = 0
+  }
+
+  private func handleEncodedSample(_ sampleBuffer: CMSampleBuffer, durationUs: UInt32) {
+    var isKeyframe = false
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
+       let first = attachments.first {
+      let notSync = (first[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+      isKeyframe = !notSync
+    }
+
+    guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+
+    var nalHeaderLength: Int32 = 4
+    var annexB = Data()
+    let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+
+    if isKeyframe, let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+      var paramCount: Int = 0
+      CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+        formatDesc,
+        parameterSetIndex: 0,
+        parameterSetPointerOut: nil,
+        parameterSetSizeOut: nil,
+        parameterSetCountOut: &paramCount,
+        nalUnitHeaderLengthOut: &nalHeaderLength
+      )
+      for idx in 0..<paramCount {
+        var paramPtr: UnsafePointer<UInt8>?
+        var paramSize: Int = 0
+        let s = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+          formatDesc,
+          parameterSetIndex: idx,
+          parameterSetPointerOut: &paramPtr,
+          parameterSetSizeOut: &paramSize,
+          parameterSetCountOut: nil,
+          nalUnitHeaderLengthOut: nil
+        )
+        if s == noErr, let ptr = paramPtr, paramSize > 0 {
+          annexB.append(contentsOf: startCode)
+          annexB.append(ptr, count: paramSize)
+        }
+      }
+    } else if let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer) {
+      var hdrLen: Int32 = 4
+      CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+        formatDesc,
+        parameterSetIndex: 0,
+        parameterSetPointerOut: nil,
+        parameterSetSizeOut: nil,
+        parameterSetCountOut: nil,
+        nalUnitHeaderLengthOut: &hdrLen
+      )
+      if hdrLen > 0 && hdrLen <= 4 {
+        nalHeaderLength = hdrLen
+      }
+    }
+
+    var totalLength: Int = 0
+    var dataPointer: UnsafeMutablePointer<Int8>?
+    let blockStatus = CMBlockBufferGetDataPointer(
+      dataBuffer,
+      atOffset: 0,
+      lengthAtOffsetOut: nil,
+      totalLengthOut: &totalLength,
+      dataPointerOut: &dataPointer
+    )
+    guard blockStatus == kCMBlockBufferNoErr, let basePtr = dataPointer, totalLength > 0 else {
+      return
+    }
+
+    let hdrBytes = Int(nalHeaderLength)
+    var offset = 0
+    while offset + hdrBytes <= totalLength {
+      var nalLen: Int = 0
+      for b in 0..<hdrBytes {
+        let byteVal = UInt8(bitPattern: basePtr[offset + b])
+        nalLen = (nalLen << 8) | Int(byteVal)
+      }
+      offset += hdrBytes
+      guard nalLen > 0 && offset + nalLen <= totalLength else { break }
+      annexB.append(contentsOf: startCode)
+      basePtr.advanced(by: offset).withMemoryRebound(to: UInt8.self, capacity: nalLen) { u8Ptr in
+        annexB.append(u8Ptr, count: nalLen)
+      }
+      offset += nalLen
+    }
+
+    guard !annexB.isEmpty else { return }
+
+    if !sendAstrFrame(payload: annexB, isKeyframe: isKeyframe, durationUs: durationUs) {
+      failBroadcast("与 AstraCast 主机的推流连接已断开。")
+    }
+  }
+
+  // MARK: - iOS 16+ Hardware Pixel Rotation
+
+  private func rotateIfNeeded(_ src: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> CVPixelBuffer? {
+    let angle: Int
+    switch orientation {
+    case .right, .rightMirrored:
+      angle = 90
+    case .down, .downMirrored:
+      angle = 180
+    case .left, .leftMirrored:
+      angle = 270
+    default:
+      angle = 0
+    }
+    if angle == 0 {
+      return src
+    }
+
+    if #available(iOS 16.0, *) {
+      let rotator: HardwarePixelRotator
+      if let existing = rotatorBox as? HardwarePixelRotator {
+        rotator = existing
+      } else {
+        rotator = HardwarePixelRotator()
+        rotatorBox = rotator
+      }
+      return rotator.rotate(src, angle: angle)
+    }
+    return src
+  }
+
+  private func teardownRotator() {
+    if #available(iOS 16.0, *), let existing = rotatorBox as? HardwarePixelRotator {
+      existing.invalidate()
+    }
+    rotatorBox = nil
+  }
+
+  // MARK: - Loopback Config Handshake (127.0.0.1:47891, Zero App Group)
+
+  private func fetchLocalBroadcastConfig() -> BroadcastConfig? {
+    for _ in 0..<8 {
+      if isBroadcastStopped() { return nil }
+      if let cfg = fetchLocalBroadcastConfigOnce() {
+        return cfg
+      }
+      Thread.sleep(forTimeInterval: 0.2)
+    }
+    return nil
+  }
+
+  private func fetchLocalBroadcastConfigOnce() -> BroadcastConfig? {
+    let fd = openTcpSocket(host: localConfigHost, port: Int(localConfigPort), timeoutMs: 1200)
+    guard fd >= 0 else { return nil }
+    defer { Darwin.close(fd) }
+
+    let req = "GET /config HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    guard let reqData = req.data(using: .utf8), writeAll(fd: fd, data: reqData) else {
       return nil
     }
-    return container.appendingPathComponent(socketFileName).path
+
+    var response = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+      let n = Darwin.recv(fd, &buf, buf.count, 0)
+      if n > 0 {
+        response.append(buf, count: n)
+        if response.count > 65536 { break }
+      } else {
+        break
+      }
+    }
+
+    guard let sep = "\r\n\r\n".data(using: .utf8),
+          let range = response.range(of: sep) else {
+      return nil
+    }
+    let body = response.subdata(in: range.upperBound..<response.endIndex)
+    return try? JSONDecoder().decode(BroadcastConfig.self, from: body)
   }
 
-  private func connectToHostAppSocket() {
+  // MARK: - "ASTR" Binary TCP Ingest Protocol
+
+  private func connectIngestServer(host: String, port: Int, token: String) -> Bool {
     closeSocket()
-    guard let path = socketPath() else { return }
+    let fd = openTcpSocket(host: host, port: port, timeoutMs: 8000)
+    guard fd >= 0 else { return false }
 
-    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    guard fd >= 0 else { return }
-
+    var noDelay: Int32 = 1
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &noDelay, socklen_t(MemoryLayout<Int32>.size))
     var noSigPipe: Int32 = 1
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    var sndBuf: Int32 = 1024 * 1024
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+    var sndTimeout = timeval(tv_sec: 5, tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
 
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-    path.withCString { cstr in
-      withUnsafeMutablePointer(to: &addr.sun_path.0) { ptr in
-        strncpy(ptr, cstr, maxLen - 1)
-      }
+    // Handshake: [2 bytes uint16 LE tokenLen][token bytes]
+    let tokenBytes = Array(token.utf8)
+    var handshake = Data(capacity: 2 + tokenBytes.count)
+    var lenLE = UInt16(tokenBytes.count).littleEndian
+    withUnsafeBytes(of: &lenLE) { handshake.append(contentsOf: $0) }
+    handshake.append(contentsOf: tokenBytes)
+
+    guard writeAll(fd: fd, data: handshake) else {
+      Darwin.close(fd)
+      return false
     }
 
-    let addrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
-    let res = withUnsafePointer(to: &addr) { ptr in
-      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-        Darwin.connect(fd, sa, addrLen)
+    sendLock.lock()
+    socketFD = fd
+    sendLock.unlock()
+    return true
+  }
+
+  private func sendAstrFrame(payload: Data, isKeyframe: Bool, durationUs: UInt32) -> Bool {
+    var header = Data(count: 16)
+    header.withUnsafeMutableBytes { raw in
+      raw.storeBytes(of: UInt32(0x41535452).littleEndian, toByteOffset: 0, as: UInt32.self)
+      raw.storeBytes(of: UInt8(isKeyframe ? 1 : 0), toByteOffset: 4, as: UInt8.self)
+      raw.storeBytes(of: UInt8(0), toByteOffset: 5, as: UInt8.self) // 0 = H264
+      raw.storeBytes(of: UInt16(0), toByteOffset: 6, as: UInt16.self)
+      raw.storeBytes(of: UInt32(payload.count).littleEndian, toByteOffset: 8, as: UInt32.self)
+      raw.storeBytes(of: durationUs.littleEndian, toByteOffset: 12, as: UInt32.self)
+    }
+
+    sendLock.lock()
+    defer { sendLock.unlock() }
+    guard socketFD >= 0 else { return false }
+    return writeAll(fd: socketFD, data: header) && writeAll(fd: socketFD, data: payload)
+  }
+
+  private func startControlReader() {
+    let fd = currentSocketFD()
+    guard fd >= 0 else { return }
+
+    ctrlQueue.async { [weak self] in
+      var cmd: UInt8 = 0
+      while let self = self, !self.isBroadcastStopped() {
+        let n = Darwin.recv(fd, &cmd, 1, 0)
+        if n <= 0 {
+          if n < 0 && errno == EINTR { continue }
+          if !self.isBroadcastStopped() {
+            self.failBroadcast("AstraCast 投映已结束。")
+          }
+          return
+        }
+        if cmd == 0x4B { // 'K' = Force IDR Keyframe
+          self.requestKeyframe()
+        } else if cmd == 0x42 { // 'B' + uint32 LE kbps = Adaptive Bitrate Hint
+          var buf = [UInt8](repeating: 0, count: 4)
+          var got = 0
+          while got < 4 {
+            let r = Darwin.recv(fd, &buf[got], 4 - got, 0)
+            if r <= 0 {
+              if r < 0 && errno == EINTR { continue }
+              return
+            }
+            got += r
+          }
+          let kbps = Int(UInt32(buf[0]) | (UInt32(buf[1]) << 8) | (UInt32(buf[2]) << 16) | (UInt32(buf[3]) << 24))
+          self.pipelineQueue.async { [weak self] in
+            guard let self = self, let sess = self.compressionSession else { return }
+            self.currentBitrateKbps = max(600, min(self.config?.bitrateKbps ?? 12000, kbps))
+            self.applyEncoderBitrate(sess, kbps: self.currentBitrateKbps)
+          }
+        }
       }
     }
-    if res == 0 {
-      socketFD = fd
-    } else {
+  }
+
+  private func openTcpSocket(host: String, port: Int, timeoutMs: Int32) -> Int32 {
+    var hints = addrinfo()
+    hints.ai_family = AF_UNSPEC
+    hints.ai_socktype = SOCK_STREAM
+    hints.ai_protocol = IPPROTO_TCP
+
+    var res: UnsafeMutablePointer<addrinfo>?
+    let portStr = String(port)
+    guard getaddrinfo(host, portStr, &hints, &res) == 0, let firstAddr = res else {
+      return -1
+    }
+    defer { freeaddrinfo(firstAddr) }
+
+    var ptr: UnsafeMutablePointer<addrinfo>? = firstAddr
+    while let ai = ptr {
+      let fd = Darwin.socket(ai.pointee.ai_family, ai.pointee.ai_socktype, ai.pointee.ai_protocol)
+      if fd >= 0 {
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        let origFlags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
+
+        let rc = Darwin.connect(fd, ai.pointee.ai_addr, ai.pointee.ai_addrlen)
+        var connected = (rc == 0)
+        if !connected && errno == EINPROGRESS {
+          var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+          if poll(&pfd, 1, timeoutMs) > 0 {
+            var soErr: Int32 = 0
+            var soLen = socklen_t(MemoryLayout<Int32>.size)
+            if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &soLen) == 0 && soErr == 0 {
+              connected = true
+            }
+          }
+        }
+        if connected {
+          _ = fcntl(fd, F_SETFL, origFlags)
+          if host == localConfigHost {
+            var rcvTimeout = timeval(tv_sec: 2, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
+          }
+          return fd
+        }
+        Darwin.close(fd)
+      }
+      ptr = ai.pointee.ai_next
+    }
+    return -1
+  }
+
+  private func writeAll(fd: Int32, data: Data) -> Bool {
+    return data.withUnsafeBytes { rawBuf -> Bool in
+      guard let base = rawBuf.baseAddress else { return false }
+      var sent = 0
+      let total = data.count
+      while sent < total {
+        let n = Darwin.send(fd, base.advanced(by: sent), total - sent, 0)
+        if n > 0 {
+          sent += n
+        } else if n < 0 && errno == EINTR {
+          continue
+        } else {
+          return false
+        }
+      }
+      return true
+    }
+  }
+
+  private func currentSocketFD() -> Int32 {
+    sendLock.lock()
+    let fd = socketFD
+    sendLock.unlock()
+    return fd
+  }
+
+  private func closeSocket() {
+    sendLock.lock()
+    let fd = socketFD
+    socketFD = -1
+    sendLock.unlock()
+    if fd >= 0 {
+      Darwin.shutdown(fd, SHUT_RDWR)
       Darwin.close(fd)
     }
   }
 
-  private func closeSocket() {
-    if socketFD >= 0 {
-      Darwin.close(socketFD)
-      socketFD = -1
-    }
+  // MARK: - Helpers & Stop Lifecycle
+
+  private func isBroadcastStopped() -> Bool {
+    stateLock.lock()
+    let s = _stopped
+    stateLock.unlock()
+    return s
   }
 
-  /// Scales Retina capture to max 1080p preserving aspect ratio and emits HTTP-like framed JPEG
-  /// compatible with flutter_webrtc's iOS SocketConnection / SampleUploader.
-  private func sendPixelBufferFrame(_ pixelBuffer: CVPixelBuffer, orientation: UInt32) {
-    let srcW = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
-    let srcH = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
-    let maxDim: CGFloat = 1920.0
-    let scale = min(1.0, maxDim / max(srcW, srcH))
+  private func markStopped() {
+    stateLock.lock()
+    _stopped = true
+    stateLock.unlock()
+  }
 
-    var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-    if scale < 0.999 {
-      ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+  private func requestKeyframe() {
+    stateLock.lock()
+    forceNextKeyframe = true
+    stateLock.unlock()
+  }
+
+  private func decrementInFlight() {
+    stateLock.lock()
+    if inFlightFrames > 0 {
+      inFlightFrames -= 1
     }
+    stateLock.unlock()
+  }
 
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
-    guard let jpegData = ciContext.jpegRepresentation(
-      of: ciImage,
-      colorSpace: colorSpace,
-      options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.78]
-    ) else {
+  private func failBroadcast(_ message: String) {
+    stateLock.lock()
+    if _stopped {
+      stateLock.unlock()
       return
     }
+    _stopped = true
+    stateLock.unlock()
 
-    let outW = Int(ciImage.extent.width)
-    let outH = Int(ciImage.extent.height)
-    let header =
-      "HTTP/1.1 200 OK\r\n" +
-      "Content-Length: \(jpegData.count)\r\n" +
-      "Buffer-Width: \(outW)\r\n" +
-      "Buffer-Height: \(outH)\r\n" +
-      "Buffer-Orientation: \(orientation)\r\n\r\n"
-
-    guard let headerData = header.data(using: .utf8) else { return }
-    var packet = Data(capacity: headerData.count + jpegData.count)
-    packet.append(headerData)
-    packet.append(jpegData)
-
-    let ok = packet.withUnsafeBytes { rawBuf -> Bool in
-      guard let base = rawBuf.baseAddress else { return false }
-      var total = 0
-      while total < packet.count {
-        let written = Darwin.send(socketFD, base.advanced(by: total), packet.count - total, 0)
-        if written <= 0 {
-          return false
-        }
-        total += written
-      }
-      return true
-    }
-
-    if !ok {
-      closeSocket()
-    }
+    closeSocket()
+    let err = NSError(
+      domain: "com.astracast.broadcast",
+      code: 0,
+      userInfo: [NSLocalizedDescriptionKey: message]
+    )
+    finishBroadcastWithError(err)
   }
 
   private func registerStopObserver() {
@@ -182,12 +776,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
       { _, obs, _, _, _ in
         guard let obs = obs else { return }
         let handler = Unmanaged<SampleHandler>.fromOpaque(obs).takeUnretainedValue()
-        let err = NSError(
-          domain: "com.astracast.broadcast",
-          code: 0,
-          userInfo: [NSLocalizedDescriptionKey: "已从 AstraCast 停止屏幕投映"]
-        )
-        handler.finishBroadcastWithError(err)
+        handler.failBroadcast("已从 AstraCast 停止屏幕投映")
       },
       stopNotificationName as CFString,
       nil,

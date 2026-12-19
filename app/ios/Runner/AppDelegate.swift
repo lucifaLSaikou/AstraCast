@@ -6,6 +6,7 @@ import UIKit
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let captureChannelName = "com.astracast/capture"
   private let stopDarwinNotification = "com.astracast.broadcast.stop" as CFString
+  private var activeBroadcastPicker: RPSystemBroadcastPickerView?
 
   override func application(
     _ application: UIApplication,
@@ -30,9 +31,9 @@ import UIKit
       case "prepareScreenCapture":
         result(true)
       case "checkIosBroadcastReady":
-        result(self.hasValidBroadcastExtensionAndAppGroup())
+        result(self.hasEmbeddedBroadcastExtension())
       case "showIosBroadcastPicker":
-        result(false)
+        self.presentBroadcastPicker(result: result)
       case "stopScreenCapture":
         CFNotificationCenterPostNotification(
           CFNotificationCenterGetDarwinNotifyCenter(),
@@ -48,16 +49,10 @@ import UIKit
     }
   }
 
-  /// Verifies BOTH an active provisioned App Group container AND an embedded Broadcast
-  /// Upload Extension (.appex). Calling flutter_webrtc's `deviceId: 'broadcast'` without
-  /// a valid App Group container causes a NULL pointer crash inside FlutterSocketConnection.
-  private func hasValidBroadcastExtensionAndAppGroup() -> Bool {
-    guard let groupId = Bundle.main.object(forInfoDictionaryKey: "RTCAppGroupIdentifier") as? String,
-          !groupId.isEmpty,
-          FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId) != nil else {
-      return false
-    }
-
+  /// Checks whether `PlugIns/AstraBroadcastExtension.appex` is embedded in the app bundle.
+  /// Our ReplayKit extension uses loopback config + direct TCP VideoToolbox ingest, so it
+  /// requires ZERO App Group entitlement and works on Free Apple ID sideloaded IPAs!
+  private func hasEmbeddedBroadcastExtension() -> Bool {
     guard let plugInsURL = Bundle.main.builtInPlugInsURL,
           let items = try? FileManager.default.contentsOfDirectory(
             at: plugInsURL,
@@ -68,6 +63,62 @@ import UIKit
 
     return items.contains { url in
       url.pathExtension == "appex" && url.lastPathComponent.localizedCaseInsensitiveContains("Broadcast")
+    }
+  }
+
+  /// Programmatically presents Apple's native RPSystemBroadcastPickerView with our embedded
+  /// extension pre-selected (computing the extension Bundle ID dynamically so it matches even
+  /// after Sideloadly / AltStore / SideStore rewrites the main Bundle ID!).
+  private func presentBroadcastPicker(result: @escaping FlutterResult) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else {
+        result(false)
+        return
+      }
+
+      let windowScene = UIApplication.shared.connectedScenes
+        .compactMap { $0 as? UIWindowScene }
+        .first { $0.activationState == .foregroundActive }
+        ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+
+      let hostWindow = windowScene?.windows.first { $0.isKeyWindow }
+        ?? windowScene?.windows.first
+        ?? self.window
+
+      guard let rootView = hostWindow?.rootViewController?.view else {
+        result(false)
+        return
+      }
+
+      self.activeBroadcastPicker?.removeFromSuperview()
+
+      let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
+      if let mainBundleId = Bundle.main.bundleIdentifier, !mainBundleId.isEmpty {
+        picker.preferredExtension = "\(mainBundleId).AstraBroadcastExtension"
+      }
+      picker.showsMicrophoneButton = false
+      picker.alpha = 0.01
+      picker.isUserInteractionEnabled = true
+      rootView.addSubview(picker)
+      self.activeBroadcastPicker = picker
+
+      var triggered = false
+      for subview in picker.subviews {
+        if let button = subview as? UIButton {
+          button.sendActions(for: .touchUpInside)
+          triggered = true
+          break
+        }
+      }
+
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self, weak picker] in
+        picker?.removeFromSuperview()
+        if self?.activeBroadcastPicker === picker {
+          self?.activeBroadcastPicker = nil
+        }
+      }
+
+      result(triggered)
     }
   }
 }

@@ -43,14 +43,19 @@
 	<string>AstraCast 仅在需要媒体会话初始化时声明摄像头权限描述，屏幕共享不会开启摄像头。</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>AstraCast 需要麦克风权限描述以满足系统 WebRTC 媒体组件要求。</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>AstraCast 需要本地网络权限以自动发现局域网主机并建立超低延迟 1080p60 屏幕共享连接。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_astracast._udp</string>
 	</array>
-	<key>RTCAppGroupIdentifier</key>
-	<string>group.com.astracast.shared</string>
 	<key>RTCScreenSharingExtension</key>
 	<string>$(PRODUCT_BUNDLE_IDENTIFIER).AstraBroadcastExtension</string>
 	<key>UIApplicationSceneManifest</key>

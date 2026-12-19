@@ -32,15 +32,24 @@ type EncodedFrame struct {
 	CodecID    uint8 // 0 = H264, 1 = HEVC
 }
 
-// Session represents an authorized local native ingest connection for one stream.
+// Session represents an authorized native hardware ingest connection for one stream.
 type Session struct {
-	StreamID string
-	Token    string
-	OnFrame  func(frame EncodedFrame)
-	OnClose  func()
+	StreamID  string
+	Token     string
+	OnConnect func()
+	OnFrame   func(frame EncodedFrame)
+	OnClose   func()
 
 	mu   sync.Mutex
 	conn net.Conn
+}
+
+// IsConnected reports whether an active ingest TCP client is currently attached.
+func (s *Session) IsConnected() bool {
+	s.mu.Lock()
+	connected := s.conn != nil
+	s.mu.Unlock()
+	return connected
 }
 
 // RequestKeyframe sends a 1-byte 'K' command back to the native C++ hardware encoder.
@@ -77,7 +86,7 @@ func (s *Session) Close() {
 	}
 }
 
-// Server listens on loopback TCP (127.0.0.1:0) for zero-overhead native hardware encoder streams.
+// Server listens on TCP for zero-overhead native hardware encoder streams (Windows NVENC / iOS VideoToolbox).
 type Server struct {
 	listener net.Listener
 
@@ -85,11 +94,16 @@ type Server struct {
 	sessions map[string]*Session // token -> session
 }
 
-// NewServer creates and binds a loopback TCP ingest listener.
+// NewServer creates and binds a loopback TCP ingest listener (127.0.0.1:0).
 func NewServer() (*Server, error) {
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	return NewServerWithAddr("127.0.0.1:0")
+}
+
+// NewServerWithAddr creates and binds a TCP4 ingest listener on listenAddr (e.g. "0.0.0.0:7789").
+func NewServerWithAddr(listenAddr string) (*Server, error) {
+	ln, err := net.Listen("tcp4", listenAddr)
 	if err != nil {
-		return nil, fmt.Errorf("ingest listen: %w", err)
+		return nil, fmt.Errorf("ingest listen %s: %w", listenAddr, err)
 	}
 	s := &Server{
 		listener: ln,
@@ -99,9 +113,22 @@ func NewServer() (*Server, error) {
 	return s, nil
 }
 
-// Addr returns the bound loopback TCP address (127.0.0.1:PORT).
+// Addr returns the raw bound TCP listener address.
 func (s *Server) Addr() string {
 	return s.listener.Addr().String()
+}
+
+// Port returns the bound TCP port number.
+func (s *Server) Port() int {
+	if tcpAddr, ok := s.listener.Addr().(*net.TCPAddr); ok {
+		return tcpAddr.Port
+	}
+	return 0
+}
+
+// LocalAddr returns a loopback dialable address (127.0.0.1:PORT) for local Windows encoders.
+func (s *Server) LocalAddr() string {
+	return fmt.Sprintf("127.0.0.1:%d", s.Port())
 }
 
 // Register authorizes a token for a stream ingest session.
@@ -147,6 +174,8 @@ func (s *Server) acceptLoop() {
 		if tcpConn, ok := conn.(*net.TCPConn); ok {
 			_ = tcpConn.SetNoDelay(true)
 			_ = tcpConn.SetReadBuffer(2 * 1024 * 1024)
+			_ = tcpConn.SetKeepAlive(true)
+			_ = tcpConn.SetKeepAlivePeriod(10 * time.Second)
 		}
 		go s.handleConn(conn)
 	}
@@ -187,13 +216,19 @@ func (s *Server) handleConn(conn net.Conn) {
 	sess.conn = conn
 	sess.mu.Unlock()
 
+	if sess.OnConnect != nil {
+		go sess.OnConnect()
+	}
+
 	defer func() {
+		wasCurrent := false
 		sess.mu.Lock()
 		if sess.conn == conn {
 			sess.conn = nil
+			wasCurrent = true
 		}
 		sess.mu.Unlock()
-		if sess.OnClose != nil {
+		if wasCurrent && sess.OnClose != nil {
 			sess.OnClose()
 		}
 	}()

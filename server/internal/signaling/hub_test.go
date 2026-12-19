@@ -1,7 +1,10 @@
 package signaling
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -182,5 +185,126 @@ func TestRoomLifecycleAndNativeIngestFanout(t *testing.T) {
 	beacons := hub.DiscoveryBeacons()
 	if len(beacons) != 1 || beacons[0].MemberCount != 2 || beacons[0].StreamingCount != 1 {
 		t.Fatalf("unexpected discovery beacons: %+v", beacons)
+	}
+}
+
+func TestWaitForIngestAndDetachedMobileBroadcast(t *testing.T) {
+	sfuEngine, err := sfu.NewEngine(sfu.Config{})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	ingestSrv, err := ingest.NewServerWithAddr("0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("ingest.NewServerWithAddr: %v", err)
+	}
+	defer ingestSrv.Close()
+
+	hub := NewHub(HubConfig{ServerMode: "host", Port: 7788}, sfuEngine, ingestSrv)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", hub.HandleWS)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	// 1. Viewer creates room
+	viewerWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer viewerWS.Close()
+	_ = waitForType(t, viewerWS, "welcome")
+	sendEnvelope(t, viewerWS, "room.create", "c1", protocol.RoomCreateRequest{
+		RoomName:    "iOS跨应用测试",
+		DisplayName: "PCViewer",
+		Platform:    "windows",
+	})
+	env := waitForType(t, viewerWS, "room.state")
+	var snap protocol.RoomSnapshot
+	if err := json.Unmarshal(env.Payload, &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. iOS peer joins and arms WaitForIngest + DetachOnDisconnect stream
+	iosWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = waitForType(t, iosWS, "welcome")
+	sendEnvelope(t, iosWS, "room.join", "j1", protocol.RoomJoinRequest{
+		RoomCode:    snap.RoomCode,
+		DisplayName: "iPhonePlayer",
+		Platform:    "ios",
+	})
+	_ = waitForType(t, iosWS, "room.state")
+	_ = waitForType(t, viewerWS, "room.state")
+
+	sendEnvelope(t, iosWS, "stream.publish.start", "p1", protocol.PublishStartRequest{
+		Title:              "iPhone 全系统画面",
+		SourceType:         "screen",
+		Width:              1920,
+		Height:             1080,
+		FPS:                60,
+		MaxBitrateKbps:     8000,
+		Codec:              "H264",
+		EncoderName:        "iOS ReplayKit + VideoToolbox",
+		Mode:               "native_ingest",
+		WaitForIngest:      true,
+		DetachOnDisconnect: true,
+	})
+	pubEnv := waitForType(t, iosWS, "stream.publish.ready")
+	var pubReady protocol.PublishReadyPayload
+	if err := json.Unmarshal(pubEnv.Payload, &pubReady); err != nil {
+		t.Fatal(err)
+	}
+	if pubReady.IngestPort <= 0 || pubReady.IngestToken == "" {
+		t.Fatalf("expected valid ingestPort and token, got %+v", pubReady)
+	}
+
+	// 3. Before TCP ingest connects, stream should be pending (not announced yet).
+	if b := hub.DiscoveryBeacons(); len(b) != 1 || b[0].StreamingCount != 0 {
+		t.Fatalf("expected 0 announced streams before ingest connects, got %+v", b)
+	}
+
+	// 4. Simulate iOS Broadcast Extension connecting to <host>:<ingestPort>
+	conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", pubReady.IngestPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("extension dial failed: %v", err)
+	}
+	tok := []byte(pubReady.IngestToken)
+	var tokLen [2]byte
+	binary.LittleEndian.PutUint16(tokLen[:], uint16(len(tok)))
+	_, _ = conn.Write(tokLen[:])
+	_, _ = conn.Write(tok)
+
+	// Viewer should immediately receive room.state with the live stream!
+	vEnv := waitForType(t, viewerWS, "room.state")
+	var liveSnap protocol.RoomSnapshot
+	if err := json.Unmarshal(vEnv.Payload, &liveSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(liveSnap.Streams) != 1 || liveSnap.Streams[0].StreamID != pubReady.Stream.StreamID {
+		t.Fatalf("expected 1 live stream after ingest connected, got %+v", liveSnap.Streams)
+	}
+
+	// 5. Simulate iOS main app suspended by iOS (WS drops) while ReplayKit extension keeps streaming!
+	_ = iosWS.Close()
+	vAfterDrop := waitForType(t, viewerWS, "room.state")
+	var detachedSnap protocol.RoomSnapshot
+	if err := json.Unmarshal(vAfterDrop.Payload, &detachedSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(detachedSnap.Streams) != 1 {
+		t.Fatalf("expected detached ReplayKit stream to stay alive after iOS WS disconnect, got %+v", detachedSnap.Streams)
+	}
+
+	// 6. Simulate user tapping Stop Broadcast in Control Center (TCP socket closes) -> stream cleans up!
+	_ = conn.Close()
+	vAfterStop := waitForType(t, viewerWS, "room.state")
+	var finalSnap protocol.RoomSnapshot
+	if err := json.Unmarshal(vAfterStop.Payload, &finalSnap); err != nil {
+		t.Fatal(err)
+	}
+	if len(finalSnap.Streams) != 0 {
+		t.Fatalf("expected 0 streams after extension disconnected, got %+v", finalSnap.Streams)
 	}
 }

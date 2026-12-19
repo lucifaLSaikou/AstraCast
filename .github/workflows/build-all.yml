@@ -84,21 +84,27 @@ jobs:
           path: app/build/app/outputs/flutter-apk/app-release.apk
 
   ios-app:
-    name: Build iOS Unsigned IPA (macOS)
+    name: Build iOS Unsigned IPA with Broadcast Extension (macOS)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-      - name: Install Flutter dependencies & build unsigned iOS Runner.app
+      - name: Wire AstraBroadcastExtension (.appex) target into Runner.xcodeproj
+        run: |
+          gem install --no-document xcodeproj
+          ruby scripts/add_ios_broadcast_ext.rb app/ios/Runner.xcodeproj
+      - name: Install Flutter dependencies & build unsigned iOS Runner.app + Broadcast Extension
         working-directory: app
         run: |
           flutter pub get
           flutter build ios --release --no-codesign
-      - name: Package AstraCast-unsigned.ipa
+      - name: Verify AstraBroadcastExtension.appex embedded & package IPA
         working-directory: app/build/ios
         run: |
+          test -d iphoneos/Runner.app/PlugIns/AstraBroadcastExtension.appex
+          ls -la iphoneos/Runner.app/PlugIns/AstraBroadcastExtension.appex
           rm -rf Payload AstraCast-unsigned.ipa
           mkdir -p Payload
           cp -R iphoneos/Runner.app Payload/Runner.app

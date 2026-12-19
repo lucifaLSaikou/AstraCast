@@ -9,6 +9,7 @@ import '../discovery/lan_radar.dart';
 import '../host/edge_push_bridge.dart';
 import '../host/embedded_host_manager.dart';
 import '../models/astra_models.dart';
+import '../native_bridge/ios_broadcast_config_server.dart';
 import '../native_bridge/mobile_capture_channel.dart';
 import '../native_bridge/win_capture_ffi.dart';
 import '../protocol/signaling_client.dart';
@@ -31,6 +32,7 @@ class AstraCastController extends ChangeNotifier {
   final EmbeddedHostManager _hostManager = EmbeddedHostManager();
   final EdgePushBridge _edgeBridge = EdgePushBridge();
   final WindowsNativeCaptureBridge _winCapture = WindowsNativeCaptureBridge();
+  final IosBroadcastConfigServer _iosConfigServer = IosBroadcastConfigServer();
 
   final RTCVideoRenderer remoteRenderer = RTCVideoRenderer();
   final RTCVideoRenderer localPreviewRenderer = RTCVideoRenderer();
@@ -63,6 +65,7 @@ class AstraCastController extends ChangeNotifier {
   // Publishing state
   bool isPublishing = false;
   bool isNativeHardwarePublishing = false;
+  bool isIosExtensionPublishing = false;
   String? activePublishStreamId;
   RTCPeerConnection? _pubPC;
   MediaStream? _localMediaStream;
@@ -419,8 +422,113 @@ class AstraCastController extends ChangeNotifier {
       } else {
         await _startWindowsRemoteHardwareShare(p, windowsSource);
       }
+    } else if (Platform.isIOS && await MobileCaptureChannel.isIosBroadcastExtensionReady()) {
+      await _startIosSystemBroadcastShare(p);
     } else {
       await _startWebRtcScreenShare(p, desktopSource);
+    }
+  }
+
+  String _extractServerHost(String rawAddress) {
+    final trimmed = rawAddress.trim();
+    if (trimmed.isEmpty) return '';
+    final normalized = trimmed.contains('://') ? trimmed : 'http://$trimmed';
+    final uri = Uri.tryParse(normalized);
+    if (uri != null && uri.host.isNotEmpty) {
+      return uri.host;
+    }
+    return trimmed.split(':').first;
+  }
+
+  /// Zero-App-Group iOS full-system screen sharing via embedded `AstraBroadcastExtension.appex`:
+  /// 1. Arms an authenticated `native_ingest` slot on `astracast-core` (ZeroTier / LAN / Cloud Relay).
+  /// 2. Hosts a temporary loopback config endpoint (`127.0.0.1:47891/config`) while AstraCast is in foreground.
+  /// 3. Triggers Apple's `RPSystemBroadcastPickerView` so the extension fetches config in 1ms and streams
+  ///    VideoToolbox hardware H.264 directly to the host even after switching to other apps or 3D games!
+  Future<void> _startIosSystemBroadcastShare(QualityPreset preset) async {
+    statusNotice = '正在准备 iOS 全系统 VideoToolbox 硬件推流管道...';
+    notifyListeners();
+
+    try {
+      await MobileCaptureChannel.prepareMobileScreenCapture(
+        title: 'AstraCast 星穹映界正在共享屏幕',
+        description: '${preset.title} (${preset.width}x${preset.height} @ ${preset.fps}fps)',
+      );
+
+      final resp = await _signaling.request('stream.publish.start', {
+        'title': '$displayName 的 iPhone 屏幕',
+        'sourceType': 'screen',
+        'width': preset.width,
+        'height': preset.height,
+        'fps': preset.fps,
+        'maxBitrateKbps': preset.bitrateKbps,
+        'codec': 'H264',
+        'encoderName': 'iOS ReplayKit + VideoToolbox H.264',
+        'mode': 'native_ingest',
+        'waitForIngest': true,
+        'detachOnDisconnect': true,
+      });
+
+      final payload = resp.payload as Map<String, dynamic>;
+      final streamMap = payload['stream'] as Map<String, dynamic>;
+      final streamId = streamMap['streamId'] as String;
+      final ingestPort = (payload['ingestPort'] as num?)?.toInt() ?? 0;
+      final ingestToken = payload['ingestToken'] as String? ?? '';
+
+      if (ingestPort <= 0 || ingestToken.isEmpty) {
+        _signaling.send('stream.publish.stop', {'streamId': streamId});
+        throw Exception('当前主机/中继服务器版本较旧，请将电脑端或云端更新至最新版以开启 iOS 全系统硬件推流');
+      }
+
+      String serverHost = _extractServerHost(connectedServerAddress);
+      if ((serverHost.isEmpty || serverHost == '127.0.0.1' || serverHost == 'localhost') &&
+          hostLocalIps.isNotEmpty) {
+        serverHost = hostLocalIps.first;
+      }
+      if (serverHost.isEmpty) {
+        _signaling.send('stream.publish.stop', {'streamId': streamId});
+        throw Exception('未能解析主机 IP 地址，请重新进入星域房间后重试');
+      }
+
+      await _iosConfigServer.start(
+        host: serverHost,
+        port: ingestPort,
+        token: ingestToken,
+        width: preset.width,
+        height: preset.height,
+        fps: preset.fps,
+        bitrateKbps: preset.bitrateKbps,
+        onFetched: () {
+          if (isIosExtensionPublishing && !isPublishing) {
+            statusNotice = '录屏扩展已就绪，正在连接主机 ($serverHost:$ingestPort)...';
+            notifyListeners();
+          }
+        },
+      );
+
+      activePublishStreamId = streamId;
+      isIosExtensionPublishing = true;
+      publishTelemetry = StreamTelemetry(
+        width: preset.width,
+        height: preset.height,
+        fps: preset.fps.toDouble(),
+        bitrateKbps: preset.bitrateKbps.toDouble(),
+        rttMs: _signaling.rttMs,
+        codec: 'H264',
+        encoderName: 'ReplayKit VideoToolbox',
+        isHardware: true,
+      );
+
+      final popped = await MobileCaptureChannel.showIosBroadcastPicker();
+      statusNotice = popped
+          ? '请在弹出的系统面板中点击「开始直播」，开启后可自由切换到其他 App 或游戏'
+          : '未能自动弹出系统面板，请下拉 iOS 控制中心长按「屏幕录制」选择 AstraCast 屏幕投映';
+      notifyListeners();
+    } catch (e) {
+      await stopScreenShare();
+      lastError = e.toString().replaceFirst('Exception: ', '');
+      statusNotice = null;
+      notifyListeners();
     }
   }
 
@@ -667,29 +775,12 @@ class AstraCastController extends ChangeNotifier {
           title: 'AstraCast 星穹映界正在共享屏幕',
           description: '${preset.title} (${preset.width}x${preset.height} @ ${preset.fps}fps)',
         );
-        // CRITICAL: Only pass `deviceId: 'broadcast'` when an actual Broadcast Upload Extension
-        // and valid App Group container exist. Otherwise flutter_webrtc's FlutterSocketConnection
-        // dereferences a NULL container URL and crashes with SIGSEGV on free sideloaded IPAs.
-        final hasBroadcastExt = await MobileCaptureChannel.isIosBroadcastExtensionReady();
-        if (hasBroadcastExt) {
-          constraints = <String, dynamic>{
-            'audio': false,
-            'video': {
-              'deviceId': 'broadcast',
-              'mandatory': {
-                'minWidth': preset.width,
-                'minHeight': preset.height,
-                'minFrameRate': preset.fps,
-              },
-            },
-          };
-        } else {
-          // Safe built-in RPScreenRecorder mode (no App Group or Broadcast Extension required).
-          constraints = <String, dynamic>{
-            'audio': false,
-            'video': true,
-          };
-        }
+        // Safe fallback when AstraBroadcastExtension.appex was stripped during sideloading:
+        // uses built-in in-app RPScreenRecorder (never dereferences NULL App Group container).
+        constraints = <String, dynamic>{
+          'audio': false,
+          'video': true,
+        };
       } else {
         constraints = <String, dynamic>{
           'audio': false,
@@ -815,7 +906,9 @@ class AstraCastController extends ChangeNotifier {
       _winCapture.stopStream();
     }
     await _edgeBridge.stop();
+    await _iosConfigServer.stop();
     isNativeHardwarePublishing = false;
+    isIosExtensionPublishing = false;
 
     if (_pubPC != null) {
       try {
@@ -925,6 +1018,33 @@ class AstraCastController extends ChangeNotifier {
             }
           }
           notifyListeners();
+        }
+        break;
+
+      case 'stream.ingest.connected':
+        if (msg.payload is Map<String, dynamic>) {
+          final sid = msg.payload['streamId'] as String? ?? '';
+          if (sid.isNotEmpty && sid == activePublishStreamId && isIosExtensionPublishing) {
+            isPublishing = true;
+            statusNotice = null;
+            unawaited(_iosConfigServer.stop());
+            notifyListeners();
+          }
+        }
+        break;
+
+      case 'stream.publish.stopped':
+        if (msg.payload is Map<String, dynamic>) {
+          final sid = msg.payload['streamId'] as String? ?? '';
+          if (sid.isNotEmpty && sid == activePublishStreamId && isIosExtensionPublishing) {
+            activePublishStreamId = null;
+            isPublishing = false;
+            isIosExtensionPublishing = false;
+            statusNotice = null;
+            publishTelemetry = const StreamTelemetry();
+            unawaited(_iosConfigServer.stop());
+            notifyListeners();
+          }
         }
         break;
 
@@ -1083,7 +1203,19 @@ class AstraCastController extends ChangeNotifier {
   Future<void> _pollTelemetry() async {
     bool changed = false;
 
-    if (isPublishing && isNativeHardwarePublishing) {
+    if (isPublishing && isIosExtensionPublishing) {
+      publishTelemetry = StreamTelemetry(
+        width: publishTelemetry.width,
+        height: publishTelemetry.height,
+        fps: publishTelemetry.fps,
+        bitrateKbps: publishTelemetry.bitrateKbps,
+        rttMs: _signaling.rttMs,
+        codec: 'H264',
+        encoderName: 'ReplayKit VideoToolbox',
+        isHardware: true,
+      );
+      changed = true;
+    } else if (isPublishing && isNativeHardwarePublishing) {
       final st = _winCapture.getStats();
       if (st != null) {
         publishTelemetry = StreamTelemetry(
@@ -1192,6 +1324,21 @@ class AstraCastController extends ChangeNotifier {
   }
 
   void _handleUnexpectedDisconnect() {
+    if (isIosExtensionPublishing) {
+      // Do NOT send Darwin stop notification to AstraBroadcastExtension!
+      // When iOS suspends the main Flutter app while the user plays another app/game,
+      // the detached ReplayKit extension continues streaming directly to astracast-core.
+      unawaited(_iosConfigServer.stop());
+      activePublishStreamId = null;
+      isPublishing = false;
+      isIosExtensionPublishing = false;
+      unawaited(stopWatching());
+      currentRoom = null;
+      connectionState = AstraConnectionState.disconnected;
+      lastError = '主 App 后台挂起已断开信令，系统录屏扩展仍在后台继续推流（可在顶部状态栏或控制中心停止）';
+      notifyListeners();
+      return;
+    }
     unawaited(stopScreenShare());
     unawaited(stopWatching());
     currentRoom = null;

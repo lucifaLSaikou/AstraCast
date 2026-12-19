@@ -81,9 +81,11 @@ func (p *peerConn) close() {
 }
 
 type activeStream struct {
-	info        protocol.StreamInfo
-	ingestToken string
-	ingestSess  *ingest.Session
+	info               protocol.StreamInfo
+	ingestToken        string
+	ingestSess         *ingest.Session
+	pending            bool
+	detachOnDisconnect bool
 }
 
 type room struct {
@@ -110,6 +112,9 @@ func (r *room) snapshot() protocol.RoomSnapshot {
 	}
 	streams := make([]protocol.StreamInfo, 0, len(r.streams))
 	for _, st := range r.streams {
+		if st.pending {
+			continue
+		}
 		streams = append(streams, st.info)
 	}
 	return protocol.RoomSnapshot{
@@ -156,13 +161,19 @@ func (h *Hub) DiscoveryBeacons() []protocol.DiscoveryBeacon {
 		if hostPeer, ok := r.members[r.hostPeerID]; ok && hostPeer.displayName != "" {
 			hostName = hostPeer.displayName
 		}
+		liveStreams := 0
+		for _, st := range r.streams {
+			if !st.pending {
+				liveStreams++
+			}
+		}
 		beacons = append(beacons, protocol.DiscoveryBeacon{
 			RoomCode:       r.code,
 			RoomName:       r.name,
 			HostName:       hostName,
 			HasPassword:    r.password != "",
 			MemberCount:    len(r.members),
-			StreamingCount: len(r.streams),
+			StreamingCount: liveStreams,
 		})
 	}
 	return beacons
@@ -285,7 +296,7 @@ func (h *Hub) dispatch(p *peerConn, env protocol.Envelope) {
 	case "room.join":
 		h.handleRoomJoin(p, env.RequestID, env.Payload)
 	case "room.leave":
-		h.leaveCurrentRoom(p)
+		h.leaveCurrentRoom(p, false)
 		p.sendJSON("room.left", env.RequestID, map[string]any{"ok": true})
 	case "stream.publish.start":
 		h.handlePublishStart(p, env.RequestID, env.Payload)
@@ -317,7 +328,7 @@ func (h *Hub) handleRoomCreate(p *peerConn, reqID string, raw json.RawMessage) {
 		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "bad_payload", Message: "Invalid room.create payload"})
 		return
 	}
-	h.leaveCurrentRoom(p)
+	h.leaveCurrentRoom(p, false)
 
 	if strings.TrimSpace(req.RoomName) == "" {
 		req.RoomName = "星穹观测站"
@@ -359,7 +370,7 @@ func (h *Hub) handleRoomJoin(p *peerConn, reqID string, raw json.RawMessage) {
 		return
 	}
 	code := strings.ToUpper(strings.TrimSpace(req.RoomCode))
-	h.leaveCurrentRoom(p)
+	h.leaveCurrentRoom(p, false)
 
 	h.mu.Lock()
 	r, ok := h.rooms[code]
@@ -418,7 +429,8 @@ func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage)
 	}
 
 	h.mu.Lock()
-	r, ok := h.rooms[p.roomCode]
+	roomCode := p.roomCode
+	r, ok := h.rooms[roomCode]
 	if !ok {
 		h.mu.Unlock()
 		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "not_in_room", Message: "请先进入星域房间再发起屏幕共享"})
@@ -465,6 +477,7 @@ func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage)
 	var ingestSess *ingest.Session
 	var ingestToken string
 	var ingestAddr string
+	var ingestPort int
 
 	sfuStream, err := h.sfu.CreateStream(
 		streamID,
@@ -477,7 +490,7 @@ func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage)
 			p.sendJSON("stream.request_keyframe", "", protocol.StreamKeyframeRequest{StreamID: streamID})
 		},
 		func(count int) {
-			h.updateViewerCount(p.roomCode, streamID, count)
+			h.updateViewerCount(roomCode, streamID, count)
 		},
 	)
 	if err != nil {
@@ -487,17 +500,25 @@ func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage)
 
 	if mode == "native_ingest" {
 		ingestToken = randomHex(16)
-		ingestAddr = h.ingest.Addr()
+		ingestAddr = h.ingest.LocalAddr()
+		ingestPort = h.ingest.Port()
+		tokCopy := ingestToken
 		ingestSess = &ingest.Session{
 			StreamID: streamID,
 			Token:    ingestToken,
+			OnConnect: func() {
+				h.onNativeIngestConnected(roomCode, streamID, tokCopy, p)
+			},
 			OnFrame: func(frame ingest.EncodedFrame) {
 				sfuStream.WriteNativeFrame(frame)
 			},
 			OnClose: func() {
-				log.Printf("[hub] native ingest disconnected for stream %s", streamID)
+				h.onNativeIngestClosed(roomCode, streamID, tokCopy, p)
 			},
 		}
+		sfuStream.SetBitrateCallback(func(kbps uint32) {
+			ingestSess.SuggestBitrateKbps(kbps)
+		})
 		h.ingest.Register(ingestSess)
 	}
 
@@ -518,8 +539,10 @@ func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage)
 		ViewerCount:    0,
 	}
 
+	waitForIngest := mode == "native_ingest" && req.WaitForIngest
+
 	h.mu.Lock()
-	r, ok = h.rooms[p.roomCode]
+	r, ok = h.rooms[roomCode]
 	if !ok {
 		h.mu.Unlock()
 		h.sfu.RemoveStream(streamID)
@@ -529,9 +552,11 @@ func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage)
 		return
 	}
 	r.streams[streamID] = &activeStream{
-		info:        info,
-		ingestToken: ingestToken,
-		ingestSess:  ingestSess,
+		info:               info,
+		ingestToken:        ingestToken,
+		ingestSess:         ingestSess,
+		pending:            waitForIngest,
+		detachOnDisconnect: req.DetachOnDisconnect,
 	}
 	snap := r.snapshot()
 	members := snapshotPeers(r)
@@ -540,13 +565,23 @@ func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage)
 	p.sendJSON("stream.publish.ready", reqID, protocol.PublishReadyPayload{
 		Stream:      info,
 		IngestAddr:  ingestAddr,
+		IngestPort:  ingestPort,
 		IngestToken: ingestToken,
 	})
-	for _, m := range members {
-		m.sendJSON("room.state", "", snap)
+	if waitForIngest {
+		tokCopy := ingestToken
+		time.AfterFunc(90*time.Second, func() {
+			h.expirePendingIngest(roomCode, streamID, tokCopy)
+		})
+		log.Printf("[hub] stream armed (waiting for ingest): id=%s port=%d %dx%d@%dfps by %s",
+			streamID, ingestPort, info.Width, info.Height, info.FPS, p.displayName)
+	} else {
+		for _, m := range members {
+			m.sendJSON("room.state", "", snap)
+		}
+		log.Printf("[hub] stream started: id=%s mode=%s %dx%d@%dfps by %s",
+			streamID, mode, info.Width, info.Height, info.FPS, p.displayName)
 	}
-	log.Printf("[hub] stream started: id=%s mode=%s %dx%d@%dfps by %s",
-		streamID, mode, info.Width, info.Height, info.FPS, p.displayName)
 }
 
 func (h *Hub) handlePublishStop(p *peerConn, reqID string, raw json.RawMessage) {
@@ -702,7 +737,88 @@ func (h *Hub) updateViewerCount(roomCode, streamID string, count int) {
 	}
 }
 
-func (h *Hub) leaveCurrentRoom(p *peerConn) {
+func (h *Hub) onNativeIngestConnected(roomCode, streamID, token string, pub *peerConn) {
+	h.mu.Lock()
+	r, ok := h.rooms[roomCode]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	st, exists := r.streams[streamID]
+	if !exists || st.ingestToken != token {
+		h.mu.Unlock()
+		return
+	}
+	wasPending := st.pending
+	st.pending = false
+	snap := r.snapshot()
+	members := snapshotPeers(r)
+	h.mu.Unlock()
+
+	log.Printf("[hub] native ingest connected for stream %s (wasPending=%v)", streamID, wasPending)
+	if pub != nil {
+		pub.sendJSON("stream.ingest.connected", "", map[string]any{"streamId": streamID})
+	}
+	if wasPending {
+		for _, m := range members {
+			m.sendJSON("room.state", "", snap)
+		}
+	}
+}
+
+func (h *Hub) onNativeIngestClosed(roomCode, streamID, token string, pub *peerConn) {
+	h.mu.Lock()
+	r, ok := h.rooms[roomCode]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	st, exists := r.streams[streamID]
+	if !exists || st.ingestToken != token {
+		h.mu.Unlock()
+		return
+	}
+	delete(r.streams, streamID)
+	var snap protocol.RoomSnapshot
+	var members []*peerConn
+	if len(r.members) == 0 && len(r.streams) == 0 {
+		delete(h.rooms, roomCode)
+	} else {
+		snap = r.snapshot()
+		members = snapshotPeers(r)
+	}
+	h.mu.Unlock()
+
+	log.Printf("[hub] native ingest disconnected; cleaning up stream %s", streamID)
+	h.cleanupStream(st)
+	if pub != nil {
+		pub.sendJSON("stream.publish.stopped", "", map[string]any{"streamId": streamID})
+	}
+	for _, m := range members {
+		m.sendJSON("room.state", "", snap)
+	}
+}
+
+func (h *Hub) expirePendingIngest(roomCode, streamID, token string) {
+	h.mu.Lock()
+	r, ok := h.rooms[roomCode]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	st, exists := r.streams[streamID]
+	if !exists || st.ingestToken != token || !st.pending {
+		h.mu.Unlock()
+		return
+	}
+	delete(r.streams, streamID)
+	h.mu.Unlock()
+
+	log.Printf("[hub] expired pending native ingest stream %s (no encoder connected within 90s)", streamID)
+	h.cleanupStream(st)
+}
+
+func (h *Hub) leaveCurrentRoom(p *peerConn, isDisconnect bool) {
 	h.mu.Lock()
 	code := p.roomCode
 	if code == "" {
@@ -724,6 +840,12 @@ func (h *Hub) leaveCurrentRoom(p *peerConn) {
 	var remainingStreamIDs []string
 	for sid, st := range r.streams {
 		if st.info.PublisherID == p.id {
+			// If iOS app WebSocket is suspended by OS while switching to a game, keep active ReplayKit stream alive!
+			if isDisconnect && st.detachOnDisconnect && st.ingestSess != nil && st.ingestSess.IsConnected() {
+				log.Printf("[hub] keeping detached native ingest stream %s alive after peer %s WS disconnect", sid, p.id)
+				remainingStreamIDs = append(remainingStreamIDs, sid)
+				continue
+			}
 			removedStreams = append(removedStreams, st)
 			delete(r.streams, sid)
 		} else {
@@ -731,10 +853,10 @@ func (h *Hub) leaveCurrentRoom(p *peerConn) {
 		}
 	}
 
-	// Migrate host if room still has members, else destroy room.
+	// Migrate host if room still has members; destroy room only when both members and detached streams are gone.
 	var snap protocol.RoomSnapshot
 	var members []*peerConn
-	if len(r.members) == 0 {
+	if len(r.members) == 0 && len(r.streams) == 0 {
 		delete(h.rooms, code)
 	} else {
 		if r.hostPeerID == p.id {
@@ -762,7 +884,7 @@ func (h *Hub) leaveCurrentRoom(p *peerConn) {
 }
 
 func (h *Hub) onPeerDisconnected(p *peerConn) {
-	h.leaveCurrentRoom(p)
+	h.leaveCurrentRoom(p, true)
 	h.mu.Lock()
 	delete(h.peers, p.id)
 	h.mu.Unlock()

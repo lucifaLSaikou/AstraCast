@@ -82,21 +82,24 @@ type RoomSnapshot struct {
 
 // PublishStartRequest announces intent to start sharing screen.
 type PublishStartRequest struct {
-	Title          string `json:"title"`
-	SourceType     string `json:"sourceType"`
-	Width          int    `json:"width"`
-	Height         int    `json:"height"`
-	FPS            int    `json:"fps"`
-	MaxBitrateKbps int    `json:"maxBitrateKbps"`
-	Codec          string `json:"codec"`
-	EncoderName    string `json:"encoderName,omitempty"`
-	Mode           string `json:"mode"` // webrtc | native_ingest
+	Title              string `json:"title"`
+	SourceType         string `json:"sourceType"`
+	Width              int    `json:"width"`
+	Height             int    `json:"height"`
+	FPS                int    `json:"fps"`
+	MaxBitrateKbps     int    `json:"maxBitrateKbps"`
+	Codec              string `json:"codec"`
+	EncoderName        string `json:"encoderName,omitempty"`
+	Mode               string `json:"mode"`                         // webrtc | native_ingest
+	WaitForIngest      bool   `json:"waitForIngest,omitempty"`      // announce to room once TCP ingest connects
+	DetachOnDisconnect bool   `json:"detachOnDisconnect,omitempty"` // keep live if mobile app WS suspends in background
 }
 
 // PublishReadyPayload acknowledges stream creation and provides ingest details if native_ingest.
 type PublishReadyPayload struct {
 	Stream      StreamInfo `json:"stream"`
 	IngestAddr  string     `json:"ingestAddr,omitempty"`
+	IngestPort  int        `json:"ingestPort,omitempty"`
 	IngestToken string     `json:"ingestToken,omitempty"`
 }
 

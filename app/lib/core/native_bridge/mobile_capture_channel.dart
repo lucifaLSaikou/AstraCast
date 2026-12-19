@@ -20,8 +20,9 @@ class MobileCaptureChannel {
     return ok ?? false;
   }
 
-  /// Returns true ONLY when the iOS app has both a provisioned App Group container
-  /// and an embedded ReplayKit Broadcast Upload Extension (.appex).
+  /// Returns true when the iOS app embeds `AstraBroadcastExtension.appex`.
+  /// Because AstraCast uses loopback config + direct VideoToolbox TCP ingest,
+  /// NO App Group entitlement is required — works on Free Apple ID sideloading!
   static Future<bool> isIosBroadcastExtensionReady() async {
     if (!Platform.isIOS) return false;
     try {
