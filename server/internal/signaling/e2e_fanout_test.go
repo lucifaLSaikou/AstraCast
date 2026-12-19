@@ -13,6 +13,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
 
 	"astracast-core/internal/ingest"
 	"astracast-core/internal/protocol"
@@ -250,4 +251,229 @@ func TestMultiViewer1080p60Fanout(t *testing.T) {
 		}
 		t.Logf("viewer %d (%s) received %d live WebRTC H.264 RTP packets", i, platforms[i], got)
 	}
+}
+
+// TestWebRTCAudioVideoDualTrackFanout verifies that a WebRTC publisher sending synchronized
+// H.264 video + Opus audio tracks into the SFU delivers BOTH video and audio RTP packets
+// under the same MediaStream ID to subscribers.
+func TestWebRTCAudioVideoDualTrackFanout(t *testing.T) {
+	sfuEngine, err := sfu.NewEngine(sfu.Config{})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	hub := NewHub(HubConfig{ServerMode: "relay", Port: 7788}, sfuEngine, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", hub.HandleWS)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	// 1. Publisher creates/joins room with preferred code
+	pubWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pubWS.Close()
+	_ = waitForType(t, pubWS, "welcome")
+	sendEnvelope(t, pubWS, "room.join_or_create", "jc1", protocol.RoomJoinRequest{
+		RoomCode:    "KOA3RD",
+		DisplayName: "PlayerA1",
+		Platform:    "windows",
+	})
+	var snap protocol.RoomSnapshot
+	_ = json.Unmarshal(waitForType(t, pubWS, "room.state").Payload, &snap)
+	if snap.RoomCode != "KOA3RD" {
+		t.Fatalf("expected room code KOA3RD, got %s", snap.RoomCode)
+	}
+
+	// 2. Publisher starts WebRTC stream with synchronized audio
+	sendEnvelope(t, pubWS, "stream.publish.start", "p1", protocol.PublishStartRequest{
+		Title:      "AstroDX Gameplay",
+		SourceType: "window",
+		Width:      1920,
+		Height:     1080,
+		FPS:        60,
+		Codec:      "H264",
+		Mode:       "webrtc",
+		HasAudio:   true,
+		AudioCodec: "audio/opus",
+	})
+	var pubReady protocol.PublishReadyPayload
+	_ = json.Unmarshal(waitForType(t, pubWS, "stream.publish.ready").Payload, &pubReady)
+
+	// Build publisher PeerConnection with Video (H264) + Audio (Opus) tracks
+	pubME := &webrtc.MediaEngine{}
+	_ = pubME.RegisterDefaultCodecs()
+	pubSE := webrtc.SettingEngine{}
+	pubSE.SetIncludeLoopbackCandidate(true)
+	pubAPI := webrtc.NewAPI(webrtc.WithMediaEngine(pubME), webrtc.WithSettingEngine(pubSE))
+	pubPC, err := pubAPI.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pubPC.Close()
+
+	videoTrack, err := webrtc.NewTrackLocalStaticSample(
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000},
+		"video", "player-av",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	audioTrack, err := webrtc.NewTrackLocalStaticSample(
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2},
+		"audio", "player-av",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pubPC.AddTrack(videoTrack); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pubPC.AddTrack(audioTrack); err != nil {
+		t.Fatal(err)
+	}
+
+	pubConnected := make(chan struct{})
+	var pubConnOnce atomic.Bool
+	pubPC.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
+		if st == webrtc.PeerConnectionStateConnected && pubConnOnce.CompareAndSwap(false, true) {
+			close(pubConnected)
+		}
+	})
+
+	offer, err := pubPC.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatherDone := webrtc.GatheringCompletePromise(pubPC)
+	if err := pubPC.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	<-gatherDone
+
+	sendEnvelope(t, pubWS, "webrtc.offer", "o1", protocol.WebRTCSDPPayload{
+		Role:     "publish",
+		StreamID: pubReady.Stream.StreamID,
+		Type:     "offer",
+		SDP:      pubPC.LocalDescription().SDP,
+	})
+	var pubAns protocol.WebRTCSDPPayload
+	_ = json.Unmarshal(waitForType(t, pubWS, "webrtc.answer").Payload, &pubAns)
+	if err := pubPC.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: pubAns.SDP}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-pubConnected:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("publisher PC timed out connecting")
+	}
+
+	// Start pumping synthetic H.264 + Opus samples
+	stopPump := make(chan struct{})
+	defer close(stopPump)
+	go func() {
+		spsPpsIdr := []byte{
+			0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x2A, 0x96, 0x52, 0x00, 0x78, 0x02, 0x27,
+			0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+			0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0, 0x00, 0xFF, 0xEE,
+		}
+		opusSilence := []byte{0xF8, 0xFF, 0xFE}
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPump:
+				return
+			case <-ticker.C:
+				_ = videoTrack.WriteSample(media.Sample{Data: spsPpsIdr, Duration: 20 * time.Millisecond})
+				_ = audioTrack.WriteSample(media.Sample{Data: opusSilence, Duration: 20 * time.Millisecond})
+			}
+		}
+	}()
+
+	// 3. Director Web subscriber joins and subscribes to the dual-track stream
+	subWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subWS.Close()
+	_ = waitForType(t, subWS, "welcome")
+	sendEnvelope(t, subWS, "room.join", "j2", protocol.RoomJoinRequest{
+		RoomCode:    "KOA3RD",
+		DisplayName: "BroadcastStage",
+		Platform:    "web",
+	})
+	_ = waitForType(t, subWS, "room.state")
+
+	sendEnvelope(t, subWS, "stream.subscribe", "s2", protocol.StreamSubscribeRequest{
+		StreamID: pubReady.Stream.StreamID,
+	})
+	var subOffer protocol.WebRTCSDPPayload
+	_ = json.Unmarshal(waitForType(t, subWS, "webrtc.offer").Payload, &subOffer)
+	if !strings.Contains(subOffer.SDP, "m=audio") {
+		t.Fatalf("expected m=audio in subscriber offer SDP, got:\n%s", subOffer.SDP)
+	}
+
+	subPC, err := pubAPI.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subPC.Close()
+
+	var videoPkts, audioPkts atomic.Int64
+	var videoStreamID, audioStreamID string
+	subPC.OnTrack(func(remote *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		if remote.Kind() == webrtc.RTPCodecTypeVideo {
+			videoStreamID = remote.StreamID()
+		} else if remote.Kind() == webrtc.RTPCodecTypeAudio {
+			audioStreamID = remote.StreamID()
+		}
+		buf := make([]byte, 1500)
+		for {
+			if _, _, rerr := remote.Read(buf); rerr != nil {
+				return
+			}
+			if remote.Kind() == webrtc.RTPCodecTypeVideo {
+				videoPkts.Add(1)
+			} else if remote.Kind() == webrtc.RTPCodecTypeAudio {
+				audioPkts.Add(1)
+			}
+		}
+	})
+
+	if err := subPC.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: subOffer.SDP}); err != nil {
+		t.Fatal(err)
+	}
+	subAns, err := subPC.CreateAnswer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subGather := webrtc.GatheringCompletePromise(subPC)
+	if err := subPC.SetLocalDescription(subAns); err != nil {
+		t.Fatal(err)
+	}
+	<-subGather
+	sendEnvelope(t, subWS, "webrtc.answer", "a2", protocol.WebRTCSDPPayload{
+		Role:     "subscribe",
+		StreamID: pubReady.Stream.StreamID,
+		Type:     "answer",
+		SDP:      subPC.LocalDescription().SDP,
+	})
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if videoPkts.Load() >= 5 && audioPkts.Load() >= 5 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if videoPkts.Load() < 5 || audioPkts.Load() < 5 {
+		t.Fatalf("expected both video and audio RTP packets, got video=%d audio=%d", videoPkts.Load(), audioPkts.Load())
+	}
+	if videoStreamID == "" || videoStreamID != audioStreamID {
+		t.Fatalf("expected shared MediaStream ID for AV sync, got video=%q audio=%q", videoStreamID, audioStreamID)
+	}
+	t.Logf("dual-track AV sync verified: videoPkts=%d audioPkts=%d sharedStreamID=%s", videoPkts.Load(), audioPkts.Load(), videoStreamID)
 }

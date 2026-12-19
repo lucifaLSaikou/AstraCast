@@ -48,6 +48,7 @@ class AstraCastController extends ChangeNotifier {
   String savedRelayAddress = '';
   bool ecoShaderMode = true;
   bool preferNativeWinCapture = true;
+  bool captureAudio = true;
 
   // Session state
   AstraConnectionState connectionState = AstraConnectionState.disconnected;
@@ -58,6 +59,9 @@ class AstraCastController extends ChangeNotifier {
   int hostPort = 7788;
   List<IceServerEntry> _iceServers = const [];
   RoomSnapshot? currentRoom;
+  List<RoomChatMessage> chatMessages = const [];
+  int unreadChatCount = 0;
+  bool isChatVisible = false;
   List<DiscoveryBeacon> discoveredRooms = const [];
   String? statusNotice;
   String? lastError;
@@ -251,6 +255,20 @@ class AstraCastController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setChatVisibility(bool visible) {
+    isChatVisible = visible;
+    if (visible && unreadChatCount > 0) {
+      unreadChatCount = 0;
+      notifyListeners();
+    }
+  }
+
+  void sendChatMessage(String rawText) {
+    final text = rawText.trim();
+    if (text.isEmpty || currentRoom == null || !_signaling.isConnected) return;
+    _signaling.send('chat.send', {'text': text});
+  }
+
   /// Windows Host Mode: spawns local embedded `astracast-core.exe` SFU and creates a room.
   Future<void> createLocalHostRoom({
     required String roomName,
@@ -350,6 +368,8 @@ class AstraCastController extends ChangeNotifier {
 
       if (resp.payload is Map<String, dynamic>) {
         currentRoom = RoomSnapshot.fromJson(resp.payload as Map<String, dynamic>);
+        chatMessages = List<RoomChatMessage>.from(currentRoom!.chatHistory);
+        unreadChatCount = 0;
       }
       connectionState = AstraConnectionState.inRoom;
       statusNotice = null;
@@ -390,6 +410,8 @@ class AstraCastController extends ChangeNotifier {
       await _hostManager.stopHost();
     }
     currentRoom = null;
+    chatMessages = const [];
+    unreadChatCount = 0;
     connectionState = AstraConnectionState.disconnected;
     statusNotice = null;
     notifyListeners();
@@ -734,9 +756,9 @@ class AstraCastController extends ChangeNotifier {
         if (!fgsReady) {
           throw Exception('系统录屏前台服务启动失败，请确认通知与录屏权限');
         }
-        // 3. Call getDisplayMedia using the cached MediaProjection grant
+        // 3. Call getDisplayMedia using the cached MediaProjection grant (with optional audio capture)
         constraints = <String, dynamic>{
-          'audio': false,
+          'audio': captureAudio,
           'video': {
             'mandatory': {
               'minWidth': preset.width,
@@ -762,7 +784,7 @@ class AstraCastController extends ChangeNotifier {
         streamTitle = target.name.trim().isNotEmpty ? target.name.trim() : streamTitle;
         sourceType = target.type == SourceType.Window ? 'window' : 'screen';
         constraints = <String, dynamic>{
-          'audio': false,
+          'audio': captureAudio,
           'video': {
             'deviceId': {'exact': target.id},
             'mandatory': {
@@ -795,13 +817,26 @@ class AstraCastController extends ChangeNotifier {
       statusNotice = '正在建立 1080p${preset.fps} 硬件推流链路...';
       notifyListeners();
 
-      final mediaStream = await navigator.mediaDevices.getDisplayMedia(constraints);
+      MediaStream mediaStream;
+      try {
+        mediaStream = await navigator.mediaDevices.getDisplayMedia(constraints);
+      } catch (_) {
+        // Graceful fallback if OS refuses display audio track: retry video-only cleanly
+        if (constraints['audio'] == true) {
+          final fallback = Map<String, dynamic>.from(constraints)..['audio'] = false;
+          mediaStream = await navigator.mediaDevices.getDisplayMedia(fallback);
+        } else {
+          rethrow;
+        }
+      }
       final videoTracks = mediaStream.getVideoTracks();
+      final audioTracks = mediaStream.getAudioTracks();
       if (videoTracks.isEmpty) {
         await mediaStream.dispose();
         throw Exception('未获取到有效的视频屏幕轨道');
       }
       final videoTrack = videoTracks.first;
+      final audioTrack = audioTracks.isNotEmpty ? audioTracks.first : null;
 
       _localMediaStream = mediaStream;
       if (_renderersReady) {
@@ -824,6 +859,8 @@ class AstraCastController extends ChangeNotifier {
             ? 'VideoToolbox H.264'
             : (Platform.isAndroid ? 'MediaCodec H.264' : 'WebRTC H.264'),
         'mode': 'webrtc',
+        'hasAudio': audioTrack != null,
+        'audioCodec': audioTrack != null ? 'audio/opus' : '',
       });
 
       final payload = resp.payload as Map<String, dynamic>;
@@ -848,6 +885,11 @@ class AstraCastController extends ChangeNotifier {
       };
 
       final sender = await pc.addTrack(videoTrack, mediaStream);
+      if (audioTrack != null) {
+        try {
+          await pc.addTrack(audioTrack, mediaStream);
+        } catch (_) {}
+      }
       try {
         final params = sender.parameters;
         params.degradationPreference = RTCDegradationPreference.MAINTAIN_FRAMERATE;
@@ -1007,7 +1049,12 @@ class AstraCastController extends ChangeNotifier {
       case 'room.state':
         if (msg.payload is Map<String, dynamic>) {
           final snap = RoomSnapshot.fromJson(msg.payload as Map<String, dynamic>);
+          final isNewRoom = currentRoom?.roomCode != snap.roomCode;
           currentRoom = snap;
+          if (isNewRoom || (chatMessages.isEmpty && snap.chatHistory.isNotEmpty)) {
+            chatMessages = List<RoomChatMessage>.from(snap.chatHistory);
+            if (isNewRoom) unreadChatCount = 0;
+          }
           // If the stream we were watching ended, exit viewer cleanly.
           if (watchingStream != null) {
             final stillLive = snap.streams.where((s) => s.streamId == watchingStream!.streamId);
@@ -1018,6 +1065,24 @@ class AstraCastController extends ChangeNotifier {
             }
           }
           notifyListeners();
+        }
+        break;
+
+      case 'chat.message':
+        if (msg.payload is Map<String, dynamic>) {
+          final chat = RoomChatMessage.fromJson(msg.payload as Map<String, dynamic>);
+          final exists = chatMessages.any((m) => m.id.isNotEmpty && m.id == chat.id);
+          if (!exists) {
+            final updated = List<RoomChatMessage>.from(chatMessages)..add(chat);
+            if (updated.length > 150) {
+              updated.removeRange(0, updated.length - 150);
+            }
+            chatMessages = updated;
+            if (!isChatVisible && chat.senderPeerId != peerId) {
+              unreadChatCount += 1;
+            }
+            notifyListeners();
+          }
         }
         break;
 
@@ -1342,6 +1407,8 @@ class AstraCastController extends ChangeNotifier {
     unawaited(stopScreenShare());
     unawaited(stopWatching());
     currentRoom = null;
+    chatMessages = const [];
+    unreadChatCount = 0;
     connectionState = AstraConnectionState.disconnected;
     lastError = '与星域主机的连接已断开';
     notifyListeners();

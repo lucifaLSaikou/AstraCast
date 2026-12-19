@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	minPLIInterval   = 350 * time.Millisecond
-	waitTrackTimeout = 8 * time.Second
+	minPLIInterval        = 350 * time.Millisecond
+	waitTrackTimeout      = 8 * time.Second
+	waitAudioTrackTimeout = 1500 * time.Millisecond
 )
 
 // Config configures the Pion WebRTC SFU API.
@@ -94,7 +95,7 @@ func NewEngine(cfg Config) (*Engine, error) {
 	}, nil
 }
 
-// Stream holds a single published screen share and fans out packets to any number of subscribers.
+// Stream holds a single published screen share (video + optional synchronized audio) and fans out packets to any number of subscribers.
 type Stream struct {
 	ID               string
 	Mode             string // "webrtc" | "native_ingest"
@@ -102,6 +103,7 @@ type Stream struct {
 	OnRequestIDR     func() // optional hook notified when a keyframe is requested
 	OnSuggestBitrate func(kbps uint32)
 	OnViewerCount    func(count int)
+	OnAudioReady     func(codec string)
 
 	mu             sync.RWMutex
 	closed         bool
@@ -109,8 +111,12 @@ type Stream struct {
 	pubSSRC        webrtc.SSRC
 	rtpTrack       *webrtc.TrackLocalStaticRTP
 	sampleTrack    *webrtc.TrackLocalStaticSample
+	audioRtpTrack  *webrtc.TrackLocalStaticRTP
+	expectAudio    bool
 	trackReadyCh   chan struct{}
 	trackReadySet  bool
+	audioReadyCh   chan struct{}
+	audioReadySet  bool
 	subscribers    map[string]*subscriberSession // peerID -> session
 	lastPLI        time.Time
 	lastREMB       time.Time
@@ -135,6 +141,7 @@ func (e *Engine) CreateStream(streamID, mode, codec string, onRequestIDR func(),
 		OnRequestIDR:  onRequestIDR,
 		OnViewerCount: onViewerCount,
 		trackReadyCh:  make(chan struct{}),
+		audioReadyCh:  make(chan struct{}),
 		subscribers:   make(map[string]*subscriberSession),
 	}
 
@@ -188,13 +195,45 @@ func (s *Stream) markTrackReadyLocked() {
 	}
 }
 
+func (s *Stream) markAudioReadyLocked() {
+	if !s.audioReadySet {
+		s.audioReadySet = true
+		close(s.audioReadyCh)
+	}
+}
+
 func (s *Stream) localTrack() webrtc.TrackLocal {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.sampleTrack != nil {
 		return s.sampleTrack
 	}
-	return s.rtpTrack
+	if s.rtpTrack != nil {
+		return s.rtpTrack
+	}
+	return nil
+}
+
+func (s *Stream) localAudioTrack() webrtc.TrackLocal {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.audioRtpTrack == nil {
+		return nil
+	}
+	return s.audioRtpTrack
+}
+
+func (s *Stream) expectsAudio() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.expectAudio
+}
+
+// SetAudioReadyCallback registers a hook invoked when a synchronized audio track becomes active.
+func (s *Stream) SetAudioReadyCallback(cb func(codec string)) {
+	s.mu.Lock()
+	s.OnAudioReady = cb
+	s.mu.Unlock()
 }
 
 // ViewerCount returns the number of active subscribers watching this stream.
@@ -289,6 +328,9 @@ func (e *Engine) HandlePublisherOffer(
 		_ = s.pubPC.Close()
 	}
 	s.pubPC = pc
+	if sdpHasActiveAudio(sdpOffer) {
+		s.expectAudio = true
+	}
 	s.mu.Unlock()
 
 	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
@@ -305,10 +347,50 @@ func (e *Engine) HandlePublisherOffer(
 	})
 
 	pc.OnTrack(func(remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		codecCap := remote.Codec().RTPCodecCapability
+		if remote.Kind() == webrtc.RTPCodecTypeAudio {
+			log.Printf("[sfu] stream %s publisher AUDIO track active: mime=%s clock=%d ch=%d ssrc=%d",
+				s.ID, codecCap.MimeType, codecCap.ClockRate, codecCap.Channels, remote.SSRC())
+
+			localAudio, err := webrtc.NewTrackLocalStaticRTP(
+				codecCap,
+				"audio-"+s.ID,
+				"astracast-"+s.ID,
+			)
+			if err != nil {
+				log.Printf("[sfu] create audio rtp local track failed: %v", err)
+				return
+			}
+
+			s.mu.Lock()
+			s.audioRtpTrack = localAudio
+			s.expectAudio = true
+			s.markAudioReadyLocked()
+			onAudio := s.OnAudioReady
+			s.mu.Unlock()
+
+			if onAudio != nil {
+				onAudio(codecCap.MimeType)
+			}
+
+			rtpBuf := make([]byte, 1500)
+			for {
+				n, _, readErr := remote.Read(rtpBuf)
+				if readErr != nil {
+					if !errors.Is(readErr, io.EOF) {
+						log.Printf("[sfu] stream %s publisher audio read ended: %v", s.ID, readErr)
+					}
+					return
+				}
+				if _, writeErr := localAudio.Write(rtpBuf[:n]); writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
+					log.Printf("[sfu] stream %s write audio rtp error: %v", s.ID, writeErr)
+				}
+			}
+		}
+
 		if remote.Kind() != webrtc.RTPCodecTypeVideo {
 			return
 		}
-		codecCap := remote.Codec().RTPCodecCapability
 		log.Printf("[sfu] stream %s publisher track active: mime=%s fmtp=%s ssrc=%d",
 			s.ID, codecCap.MimeType, codecCap.SDPFmtpLine, remote.SSRC())
 
@@ -413,6 +495,15 @@ func (e *Engine) CreateSubscriberOffer(
 		return "", errors.New("stream has no active video track")
 	}
 
+	// If publisher negotiated an audio track, wait briefly so both video + synchronized audio are bundled into the same Offer.
+	if s.expectsAudio() {
+		select {
+		case <-s.audioReadyCh:
+		case <-time.After(waitAudioTrackTimeout):
+		}
+	}
+	audioTrack := s.localAudioTrack()
+
 	pc, err := e.api.NewPeerConnection(webrtc.Configuration{
 		ICEServers: e.iceCfgs,
 	})
@@ -424,6 +515,23 @@ func (e *Engine) CreateSubscriberOffer(
 	if err != nil {
 		_ = pc.Close()
 		return "", fmt.Errorf("subscriber add track: %w", err)
+	}
+
+	if audioTrack != nil {
+		audioSender, aErr := pc.AddTrack(audioTrack)
+		if aErr != nil {
+			log.Printf("[sfu] stream %s subscriber add audio track warning: %v", streamID, aErr)
+		} else {
+			// Drain incoming RTCP packets on the audio sender to prevent internal buffer stalls.
+			go func(sender *webrtc.RTPSender) {
+				rtcpBuf := make([]byte, 1500)
+				for {
+					if _, _, rerr := sender.Read(rtcpBuf); rerr != nil {
+						return
+					}
+				}
+			}(audioSender)
+		}
 	}
 
 	// Read incoming RTCP packets from viewer (PLI/FIR/REMB) and forward throttled feedback to publisher.
@@ -639,6 +747,7 @@ func (s *Stream) Close() {
 	}
 	s.closed = true
 	s.markTrackReadyLocked()
+	s.markAudioReadyLocked()
 	pubPC := s.pubPC
 	s.pubPC = nil
 	subs := make([]*subscriberSession, 0, len(s.subscribers))
@@ -675,4 +784,24 @@ func containsH264SPS(data []byte) bool {
 		idx = nalIdx
 	}
 	return false
+}
+
+// sdpHasActiveAudio checks whether a publisher SDP offer declares an active send audio media section.
+func sdpHasActiveAudio(sdp string) bool {
+	inAudio := false
+	hasAudio := false
+	for _, rawLine := range strings.Split(sdp, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(line, "m=") {
+			inAudio = strings.HasPrefix(line, "m=audio ")
+			if inAudio {
+				hasAudio = true
+			}
+			continue
+		}
+		if inAudio && (line == "a=inactive" || line == "a=recvonly") {
+			hasAudio = false
+		}
+	}
+	return hasAudio
 }

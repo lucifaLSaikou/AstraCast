@@ -469,13 +469,18 @@ final class SampleHandler: RPBroadcastSampleHandler {
   // MARK: - iOS 16+ Hardware Pixel Rotation
 
   private func rotateIfNeeded(_ src: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> CVPixelBuffer? {
+    // Matches Apple ReplayKit / WebRTC (`FlutterSocketConnectionFrameReader.m`):
+    // - .left  -> 90 deg clockwise (kVTRotation_CW90)
+    // - .down  -> 180 deg (kVTRotation_180)
+    // - .right -> 270 deg clockwise / 90 deg CCW (kVTRotation_CCW90)
+    // - .up    -> 0 deg (zero-copy direct encode)
     let angle: Int
     switch orientation {
-    case .right, .rightMirrored:
+    case .left, .leftMirrored:
       angle = 90
     case .down, .downMirrored:
       angle = 180
-    case .left, .leftMirrored:
+    case .right, .rightMirrored:
       angle = 270
     default:
       angle = 0

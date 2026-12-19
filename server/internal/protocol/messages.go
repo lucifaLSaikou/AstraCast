@@ -28,10 +28,11 @@ type WelcomePayload struct {
 
 // RoomCreateRequest creates a new AstraCast star-domain room.
 type RoomCreateRequest struct {
-	RoomName    string `json:"roomName"`
-	DisplayName string `json:"displayName"`
-	Platform    string `json:"platform"`
-	Password    string `json:"password,omitempty"`
+	RoomName      string `json:"roomName"`
+	DisplayName   string `json:"displayName"`
+	Platform      string `json:"platform"`
+	Password      string `json:"password,omitempty"`
+	PreferredCode string `json:"preferredCode,omitempty"`
 }
 
 // RoomJoinRequest joins an existing room via 6-character code.
@@ -66,18 +67,43 @@ type StreamInfo struct {
 	Codec          string `json:"codec"` // H264 | HEVC | VP8
 	EncoderName    string `json:"encoderName,omitempty"`
 	Mode           string `json:"mode"` // webrtc | native_ingest
+	HasAudio       bool   `json:"hasAudio,omitempty"`
+	AudioCodec     string `json:"audioCodec,omitempty"`
 	ViewerCount    int    `json:"viewerCount"`
 }
 
 // RoomSnapshot captures the complete room state for synchronization.
 type RoomSnapshot struct {
-	RoomID     string       `json:"roomId"`
-	RoomCode   string       `json:"roomCode"`
-	RoomName   string       `json:"roomName"`
-	HostPeerID string       `json:"hostPeerId"`
-	HasPass    bool         `json:"hasPassword"`
-	Members    []MemberInfo `json:"members"`
-	Streams    []StreamInfo `json:"streams"`
+	RoomID      string        `json:"roomId"`
+	RoomCode    string        `json:"roomCode"`
+	RoomName    string        `json:"roomName"`
+	HostPeerID  string        `json:"hostPeerId"`
+	HasPass     bool          `json:"hasPassword"`
+	Members     []MemberInfo  `json:"members"`
+	Streams     []StreamInfo  `json:"streams"`
+	ChatHistory []ChatMessage `json:"chatHistory,omitempty"`
+}
+
+// ChatSendRequest sends a room chat message or tournament bot command (e.g. "!ban 2").
+type ChatSendRequest struct {
+	Text        string `json:"text"`
+	ClientMsgID string `json:"clientMsgId,omitempty"`
+	IsSystem    bool   `json:"isSystem,omitempty"`
+	Side        string `json:"side,omitempty"` // RED | BLUE | SYSTEM (optional hint from bot/host)
+	DisplayName string `json:"displayName,omitempty"`
+}
+
+// ChatMessage represents a synchronized room chat entry broadcast to all members.
+type ChatMessage struct {
+	ID             string `json:"id"`
+	RoomCode       string `json:"roomCode"`
+	SenderPeerID   string `json:"senderPeerId"`
+	SenderName     string `json:"senderName"`
+	SenderPlatform string `json:"senderPlatform"`
+	IsSystem       bool   `json:"isSystem,omitempty"`
+	Side           string `json:"side,omitempty"`
+	Text           string `json:"text"`
+	TimestampMs    int64  `json:"timestampMs"`
 }
 
 // PublishStartRequest announces intent to start sharing screen.
@@ -91,6 +117,8 @@ type PublishStartRequest struct {
 	Codec              string `json:"codec"`
 	EncoderName        string `json:"encoderName,omitempty"`
 	Mode               string `json:"mode"`                         // webrtc | native_ingest
+	HasAudio           bool   `json:"hasAudio,omitempty"`           // publisher intends to transmit synchronized audio track
+	AudioCodec         string `json:"audioCodec,omitempty"`         // Opus | PCMU
 	WaitForIngest      bool   `json:"waitForIngest,omitempty"`      // announce to room once TCP ingest connects
 	DetachOnDisconnect bool   `json:"detachOnDisconnect,omitempty"` // keep live if mobile app WS suspends in background
 }

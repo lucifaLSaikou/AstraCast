@@ -9,11 +9,83 @@ import '../../theme/astra_widgets.dart';
 import '../broadcast/source_picker_sheet.dart';
 import '../settings/settings_view.dart';
 import '../viewer/stream_viewer_stage.dart';
+import 'room_chat_panel.dart';
 
-class RoomWorkspaceView extends StatelessWidget {
+class RoomWorkspaceView extends StatefulWidget {
   const RoomWorkspaceView({super.key, required this.controller});
 
   final AstraCastController controller;
+
+  @override
+  State<RoomWorkspaceView> createState() => _RoomWorkspaceViewState();
+}
+
+class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
+  AstraCastController get controller => widget.controller;
+  int _sidebarTab = 0; // 0 = 成员列表, 1 = 星域聊天室
+
+  void _openMobileChatSheet(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) {
+        final bottomInset = MediaQuery.viewInsetsOf(ctx).bottom;
+        return Padding(
+          padding: EdgeInsets.only(bottom: bottomInset),
+          child: Container(
+            height: MediaQuery.sizeOf(ctx).height * 0.72,
+            decoration: const BoxDecoration(
+              color: Color(0xF20A1024),
+              borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+              border: Border(
+                top: BorderSide(color: AstraColors.starlightCyan, width: 1.2),
+              ),
+            ),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+            child: Column(
+              children: [
+                Container(
+                  width: 42,
+                  height: 4,
+                  margin: const EdgeInsets.only(bottom: 10),
+                  decoration: BoxDecoration(
+                    color: AstraColors.borderSubtle,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+                Row(
+                  children: [
+                    const Icon(Icons.forum_rounded, size: 18, color: AstraColors.starlightCyan),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        '星域聊天室 & 赛场指令 (!ban / !pool)',
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w800,
+                          color: AstraColors.stardustPrimary,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      icon: const Icon(Icons.close_rounded, color: AstraColors.stardustSecondary),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: RoomChatPanel(controller: controller, isSheet: true),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
 
   void _copyText(BuildContext context, String text, String label) {
     Clipboard.setData(ClipboardData(text: text));
@@ -193,6 +265,15 @@ class RoomWorkspaceView extends StatelessWidget {
                     tooltip: '星域邀请码与二维码',
                     onTap: () => _showInviteDialog(context),
                   ),
+                  const SizedBox(height: 10),
+                  _RailButton(
+                    icon: Icons.forum_rounded,
+                    tooltip: '星域聊天与赛场指令 (!ban / !pool)',
+                    active: _sidebarTab == 1,
+                    badgeCount: _sidebarTab == 1 ? 0 : controller.unreadChatCount,
+                    highlightColor: AstraColors.pulsarViolet,
+                    onTap: () => setState(() => _sidebarTab = _sidebarTab == 1 ? 0 : 1),
+                  ),
                   const Spacer(),
                   _RailButton(
                     icon: Icons.tune_rounded,
@@ -249,13 +330,44 @@ class RoomWorkspaceView extends StatelessWidget {
             ),
             const SizedBox(width: 14),
 
-            // 3. Right Member & Live Stream Orbit Drawer
+            // 3. Right Member & Live Chat Orbit Drawer
             SizedBox(
-              width: 286,
+              width: 312,
               child: NebulaGlassCard(
-                padding: const EdgeInsets.all(16),
+                padding: const EdgeInsets.all(14),
                 borderRadius: 20,
-                child: _buildOrbitSidebarContent(context, room),
+                child: Column(
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _SidebarTabButton(
+                            label: '成员 (${room.members.length})',
+                            icon: Icons.groups_rounded,
+                            selected: _sidebarTab == 0,
+                            onTap: () => setState(() => _sidebarTab = 0),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: _SidebarTabButton(
+                            label: '聊天指令',
+                            icon: Icons.forum_rounded,
+                            selected: _sidebarTab == 1,
+                            badgeCount: _sidebarTab == 1 ? 0 : controller.unreadChatCount,
+                            onTap: () => setState(() => _sidebarTab = 1),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    Expanded(
+                      child: _sidebarTab == 1
+                          ? RoomChatPanel(controller: controller)
+                          : _buildOrbitSidebarContent(context, room),
+                    ),
+                  ],
+                ),
               ),
             ),
           ],
@@ -866,11 +978,130 @@ class RoomWorkspaceView extends StatelessWidget {
                       },
                     ),
                   ),
+                  const SizedBox(width: 10),
+                  Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      OutlinedButton.icon(
+                        onPressed: () => _openMobileChatSheet(context),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AstraColors.starlightCyan,
+                          side: BorderSide(
+                            color: AstraColors.starlightCyan.withValues(alpha: 0.55),
+                          ),
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                        ),
+                        icon: const Icon(Icons.forum_rounded, size: 17),
+                        label: const Text(
+                          '聊天/Ban',
+                          style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      if (controller.unreadChatCount > 0)
+                        Positioned(
+                          right: -4,
+                          top: -4,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                            decoration: const BoxDecoration(
+                              color: AstraColors.redshiftAlert,
+                              shape: BoxShape.circle,
+                            ),
+                            child: Text(
+                              '${controller.unreadChatCount > 9 ? "9+" : controller.unreadChatCount}',
+                              style: const TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w900,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
                 ],
               ),
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _SidebarTabButton extends StatelessWidget {
+  const _SidebarTabButton({
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+    this.badgeCount = 0,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+  final int badgeCount;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        decoration: BoxDecoration(
+          color: selected
+              ? AstraColors.starlightCyan.withValues(alpha: 0.18)
+              : const Color(0x55080D20),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: selected ? AstraColors.starlightCyan : AstraColors.borderSubtle,
+          ),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              icon,
+              size: 15,
+              color: selected ? AstraColors.starlightCyan : AstraColors.stardustSecondary,
+            ),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: selected ? AstraColors.starlightCyan : AstraColors.stardustSecondary,
+                ),
+              ),
+            ),
+            if (badgeCount > 0) ...[
+              const SizedBox(width: 5),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: AstraColors.redshiftAlert,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  badgeCount > 9 ? '9+' : '$badgeCount',
+                  style: const TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w900,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -883,6 +1114,7 @@ class _RailButton extends StatelessWidget {
     required this.onTap,
     this.active = false,
     this.highlightColor,
+    this.badgeCount = 0,
   });
 
   final IconData icon;
@@ -890,32 +1122,58 @@ class _RailButton extends StatelessWidget {
   final VoidCallback onTap;
   final bool active;
   final Color? highlightColor;
+  final int badgeCount;
 
   @override
   Widget build(BuildContext context) {
     final c = highlightColor ?? AstraColors.starlightCyan;
     return Tooltip(
       message: tooltip,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(14),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          width: 46,
-          height: 46,
-          decoration: BoxDecoration(
-            color: active ? c.withValues(alpha: 0.22) : const Color(0x55080D20),
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          InkWell(
+            onTap: onTap,
             borderRadius: BorderRadius.circular(14),
-            border: Border.all(
-              color: active ? c : AstraColors.borderSubtle,
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              width: 46,
+              height: 46,
+              decoration: BoxDecoration(
+                color: active ? c.withValues(alpha: 0.22) : const Color(0x55080D20),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: active ? c : AstraColors.borderSubtle,
+                ),
+              ),
+              child: Icon(
+                icon,
+                size: 21,
+                color: active ? c : AstraColors.stardustSecondary,
+              ),
             ),
           ),
-          child: Icon(
-            icon,
-            size: 21,
-            color: active ? c : AstraColors.stardustSecondary,
-          ),
-        ),
+          if (badgeCount > 0)
+            Positioned(
+              right: -3,
+              top: -3,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                decoration: BoxDecoration(
+                  color: AstraColors.redshiftAlert,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  badgeCount > 9 ? '9+' : '$badgeCount',
+                  style: const TextStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w900,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

@@ -182,6 +182,44 @@ class StreamInfo {
   }
 }
 
+class RoomChatMessage {
+  const RoomChatMessage({
+    required this.id,
+    required this.roomCode,
+    required this.senderPeerId,
+    required this.senderName,
+    required this.senderPlatform,
+    required this.isSystem,
+    required this.side,
+    required this.text,
+    required this.timestampMs,
+  });
+
+  final String id;
+  final String roomCode;
+  final String senderPeerId;
+  final String senderName;
+  final String senderPlatform;
+  final bool isSystem;
+  final String side; // RED | BLUE | SYSTEM | ''
+  final String text;
+  final int timestampMs;
+
+  factory RoomChatMessage.fromJson(Map<String, dynamic> json) {
+    return RoomChatMessage(
+      id: json['id'] as String? ?? '',
+      roomCode: json['roomCode'] as String? ?? '',
+      senderPeerId: json['senderPeerId'] as String? ?? '',
+      senderName: json['senderName'] as String? ?? '星航员',
+      senderPlatform: json['senderPlatform'] as String? ?? 'web',
+      isSystem: json['isSystem'] as bool? ?? false,
+      side: json['side'] as String? ?? '',
+      text: json['text'] as String? ?? '',
+      timestampMs: (json['timestampMs'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
 class RoomSnapshot {
   const RoomSnapshot({
     required this.roomId,
@@ -191,6 +229,7 @@ class RoomSnapshot {
     required this.hasPassword,
     required this.members,
     required this.streams,
+    this.chatHistory = const [],
   });
 
   final String roomId;
@@ -200,10 +239,12 @@ class RoomSnapshot {
   final bool hasPassword;
   final List<MemberInfo> members;
   final List<StreamInfo> streams;
+  final List<RoomChatMessage> chatHistory;
 
   factory RoomSnapshot.fromJson(Map<String, dynamic> json) {
     final rawMembers = json['members'] as List? ?? const [];
     final rawStreams = json['streams'] as List? ?? const [];
+    final rawChat = json['chatHistory'] as List? ?? const [];
     return RoomSnapshot(
       roomId: json['roomId'] as String? ?? '',
       roomCode: json['roomCode'] as String? ?? '',
@@ -217,6 +258,10 @@ class RoomSnapshot {
       streams: rawStreams
           .whereType<Map<String, dynamic>>()
           .map(StreamInfo.fromJson)
+          .toList(),
+      chatHistory: rawChat
+          .whereType<Map<String, dynamic>>()
+          .map(RoomChatMessage.fromJson)
           .toList(),
     );
   }

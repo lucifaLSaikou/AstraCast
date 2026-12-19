@@ -89,14 +89,15 @@ type activeStream struct {
 }
 
 type room struct {
-	id         string
-	code       string
-	name       string
-	password   string
-	hostPeerID string
-	members    map[string]*peerConn
-	joinedAt   map[string]int64
-	streams    map[string]*activeStream
+	id          string
+	code        string
+	name        string
+	password    string
+	hostPeerID  string
+	members     map[string]*peerConn
+	joinedAt    map[string]int64
+	streams     map[string]*activeStream
+	chatHistory []protocol.ChatMessage
 }
 
 func (r *room) snapshot() protocol.RoomSnapshot {
@@ -117,14 +118,17 @@ func (r *room) snapshot() protocol.RoomSnapshot {
 		}
 		streams = append(streams, st.info)
 	}
+	history := make([]protocol.ChatMessage, len(r.chatHistory))
+	copy(history, r.chatHistory)
 	return protocol.RoomSnapshot{
-		RoomID:     r.id,
-		RoomCode:   r.code,
-		RoomName:   r.name,
-		HostPeerID: r.hostPeerID,
-		HasPass:    r.password != "",
-		Members:    members,
-		Streams:    streams,
+		RoomID:      r.id,
+		RoomCode:    r.code,
+		RoomName:    r.name,
+		HostPeerID:  r.hostPeerID,
+		HasPass:     r.password != "",
+		Members:     members,
+		Streams:     streams,
+		ChatHistory: history,
 	}
 }
 
@@ -295,6 +299,8 @@ func (h *Hub) dispatch(p *peerConn, env protocol.Envelope) {
 		h.handleRoomCreate(p, env.RequestID, env.Payload)
 	case "room.join":
 		h.handleRoomJoin(p, env.RequestID, env.Payload)
+	case "room.join_or_create":
+		h.handleRoomJoinOrCreate(p, env.RequestID, env.Payload)
 	case "room.leave":
 		h.leaveCurrentRoom(p, false)
 		p.sendJSON("room.left", env.RequestID, map[string]any{"ok": true})
@@ -314,6 +320,8 @@ func (h *Hub) dispatch(p *peerConn, env protocol.Envelope) {
 		h.handleWebRTCAnswer(p, env.RequestID, env.Payload)
 	case "webrtc.ice":
 		h.handleWebRTCICE(p, env.Payload)
+	case "chat.send":
+		h.handleChatSend(p, env.RequestID, env.Payload)
 	default:
 		p.sendJSON("error", env.RequestID, protocol.ErrorPayload{
 			Code:    "unknown_type",
@@ -341,7 +349,7 @@ func (h *Hub) handleRoomCreate(p *peerConn, reqID string, raw json.RawMessage) {
 	}
 
 	h.mu.Lock()
-	code := h.generateUniqueCodeLocked()
+	code := h.resolvePreferredOrRandomCodeLocked(req.PreferredCode)
 	r := &room{
 		id:         "rm_" + randomHex(6),
 		code:       code,
@@ -410,6 +418,68 @@ func (h *Hub) handleRoomJoin(p *peerConn, reqID string, raw json.RawMessage) {
 		m.sendJSON("room.state", "", snap)
 	}
 	log.Printf("[hub] peer %s (%s/%s) joined room %s", p.id, p.displayName, p.platform, code)
+}
+
+func (h *Hub) handleRoomJoinOrCreate(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.RoomJoinRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "bad_payload", Message: "Invalid room.join_or_create payload"})
+		return
+	}
+	code := sanitizeRoomCode(req.RoomCode)
+	if code == "" {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "bad_payload", Message: "RoomCode is required"})
+		return
+	}
+	h.leaveCurrentRoom(p, false)
+
+	if strings.TrimSpace(req.DisplayName) == "" {
+		req.DisplayName = "KOA 导播端"
+	}
+	if req.Platform == "" {
+		req.Platform = "web"
+	}
+
+	h.mu.Lock()
+	r, ok := h.rooms[code]
+	var others []*peerConn
+	if !ok {
+		r = &room{
+			id:         "rm_" + randomHex(6),
+			code:       code,
+			name:       "KOA 3rd 比赛房 " + code,
+			password:   req.Password,
+			hostPeerID: p.id,
+			members:    map[string]*peerConn{p.id: p},
+			joinedAt:   map[string]int64{p.id: time.Now().UnixMilli()},
+			streams:    make(map[string]*activeStream),
+		}
+		h.rooms[code] = r
+		log.Printf("[hub] room auto-created via join_or_create: code=%s host=%s (%s)", code, req.DisplayName, req.Platform)
+	} else {
+		if r.password != "" && r.password != req.Password {
+			h.mu.Unlock()
+			p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "wrong_password", Message: "星域访问密钥错误"})
+			return
+		}
+		r.members[p.id] = p
+		r.joinedAt[p.id] = time.Now().UnixMilli()
+		for id, m := range r.members {
+			if id != p.id {
+				others = append(others, m)
+			}
+		}
+	}
+	p.displayName = strings.TrimSpace(req.DisplayName)
+	p.platform = req.Platform
+	p.roomCode = code
+	snap := r.snapshot()
+	h.mu.Unlock()
+
+	p.sendJSON("room.state", reqID, snap)
+	for _, m := range others {
+		m.sendJSON("room.state", "", snap)
+	}
 }
 
 func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage) {
@@ -497,6 +567,9 @@ func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage)
 		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "sfu_error", Message: err.Error()})
 		return
 	}
+	sfuStream.SetAudioReadyCallback(func(mime string) {
+		h.updateStreamAudio(roomCode, streamID, mime)
+	})
 
 	if mode == "native_ingest" {
 		ingestToken = randomHex(16)
@@ -536,6 +609,8 @@ func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage)
 		Codec:          strings.ToUpper(req.Codec),
 		EncoderName:    req.EncoderName,
 		Mode:           mode,
+		HasAudio:       req.HasAudio,
+		AudioCodec:     req.AudioCodec,
 		ViewerCount:    0,
 	}
 
@@ -715,6 +790,63 @@ func (h *Hub) handleWebRTCICE(p *peerConn, raw json.RawMessage) {
 	}
 }
 
+func (h *Hub) handleChatSend(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.ChatSendRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "bad_payload", Message: "Invalid chat.send payload"})
+		return
+	}
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		return
+	}
+	if len([]rune(text)) > 400 {
+		text = string([]rune(text)[:400])
+	}
+
+	h.mu.Lock()
+	roomCode := p.roomCode
+	r, ok := h.rooms[roomCode]
+	if !ok {
+		h.mu.Unlock()
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "not_in_room", Message: "请先进入星域房间再发送聊天消息"})
+		return
+	}
+	senderName := p.displayName
+	if req.IsSystem && strings.TrimSpace(req.DisplayName) != "" {
+		senderName = strings.TrimSpace(req.DisplayName)
+	}
+	if senderName == "" {
+		senderName = "星航员"
+	}
+
+	msg := protocol.ChatMessage{
+		ID:             "msg_" + randomHex(6),
+		RoomCode:       roomCode,
+		SenderPeerID:   p.id,
+		SenderName:     senderName,
+		SenderPlatform: p.platform,
+		IsSystem:       req.IsSystem,
+		Side:           strings.ToUpper(strings.TrimSpace(req.Side)),
+		Text:           text,
+		TimestampMs:    time.Now().UnixMilli(),
+	}
+	r.chatHistory = append(r.chatHistory, msg)
+	if len(r.chatHistory) > 100 {
+		r.chatHistory = r.chatHistory[len(r.chatHistory)-100:]
+	}
+	members := snapshotPeers(r)
+	h.mu.Unlock()
+
+	for _, m := range members {
+		m.sendJSON("chat.message", "", msg)
+	}
+	if reqID != "" {
+		p.sendJSON("chat.ack", reqID, msg)
+	}
+	log.Printf("[hub] chat [%s] %s: %s", roomCode, msg.SenderName, msg.Text)
+}
+
 func (h *Hub) updateViewerCount(roomCode, streamID string, count int) {
 	h.mu.Lock()
 	r, ok := h.rooms[roomCode]
@@ -728,6 +860,31 @@ func (h *Hub) updateViewerCount(roomCode, streamID string, count int) {
 		return
 	}
 	st.info.ViewerCount = count
+	snap := r.snapshot()
+	members := snapshotPeers(r)
+	h.mu.Unlock()
+
+	for _, m := range members {
+		m.sendJSON("room.state", "", snap)
+	}
+}
+
+func (h *Hub) updateStreamAudio(roomCode, streamID, mime string) {
+	h.mu.Lock()
+	r, ok := h.rooms[roomCode]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	st, exists := r.streams[streamID]
+	if !exists {
+		h.mu.Unlock()
+		return
+	}
+	st.info.HasAudio = true
+	if mime != "" {
+		st.info.AudioCodec = mime
+	}
 	snap := r.snapshot()
 	members := snapshotPeers(r)
 	h.mu.Unlock()
@@ -910,6 +1067,27 @@ func (h *Hub) generateUniqueCodeLocked() string {
 			return code
 		}
 	}
+}
+
+func (h *Hub) resolvePreferredOrRandomCodeLocked(preferred string) string {
+	cleaned := sanitizeRoomCode(preferred)
+	if len(cleaned) >= 4 && len(cleaned) <= 12 {
+		if _, exists := h.rooms[cleaned]; !exists {
+			return cleaned
+		}
+	}
+	return h.generateUniqueCodeLocked()
+}
+
+func sanitizeRoomCode(raw string) string {
+	raw = strings.ToUpper(strings.TrimSpace(raw))
+	var sb strings.Builder
+	for _, r := range raw {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			sb.WriteRune(r)
+		}
+	}
+	return sb.String()
 }
 
 func snapshotPeers(r *room) []*peerConn {

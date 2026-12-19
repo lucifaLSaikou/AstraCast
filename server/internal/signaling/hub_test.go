@@ -308,3 +308,62 @@ func TestWaitForIngestAndDetachedMobileBroadcast(t *testing.T) {
 		t.Fatalf("expected 0 streams after extension disconnected, got %+v", finalSnap.Streams)
 	}
 }
+
+func TestRoomChatAndHistorySync(t *testing.T) {
+	sfuEngine, err := sfu.NewEngine(sfu.Config{})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	hub := NewHub(HubConfig{ServerMode: "host", Port: 7788}, sfuEngine, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", hub.HandleWS)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	p1, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p1.Close()
+	_ = waitForType(t, p1, "welcome")
+	sendEnvelope(t, p1, "room.join_or_create", "c1", protocol.RoomJoinRequest{
+		RoomCode:    "KOA3RD",
+		DisplayName: "PlayerRed",
+		Platform:    "android",
+	})
+	_ = waitForType(t, p1, "room.state")
+
+	// PlayerRed sends a !ban command in chat
+	sendEnvelope(t, p1, "chat.send", "m1", protocol.ChatSendRequest{
+		Text: "!ban 2",
+	})
+	chatEnv := waitForType(t, p1, "chat.message")
+	var msg protocol.ChatMessage
+	if err := json.Unmarshal(chatEnv.Payload, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.SenderName != "PlayerRed" || msg.Text != "!ban 2" || msg.RoomCode != "KOA3RD" {
+		t.Fatalf("unexpected chat message: %+v", msg)
+	}
+
+	// Late-joining member should immediately receive chatHistory in room.state
+	p2, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2.Close()
+	_ = waitForType(t, p2, "welcome")
+	sendEnvelope(t, p2, "room.join", "j2", protocol.RoomJoinRequest{
+		RoomCode:    "KOA3RD",
+		DisplayName: "PlayerBlue",
+		Platform:    "ios",
+	})
+	var snap protocol.RoomSnapshot
+	if err := json.Unmarshal(waitForType(t, p2, "room.state").Payload, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.ChatHistory) != 1 || snap.ChatHistory[0].Text != "!ban 2" {
+		t.Fatalf("expected chatHistory with 1 message, got %+v", snap.ChatHistory)
+	}
+}
