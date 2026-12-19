@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,7 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   test('IosBroadcastConfigServer serves JSON config on loopback and notifies callback', () async {
     final srv = IosBroadcastConfigServer();
-    var fetched = false;
+    final fetched = Completer<void>();
 
     await srv.start(
       host: '10.147.20.5',
@@ -18,7 +19,9 @@ void main() {
       fps: 60,
       bitrateKbps: 8000,
       listenPort: 0,
-      onFetched: () => fetched = true,
+      onFetched: () {
+        if (!fetched.isCompleted) fetched.complete();
+      },
     );
 
     expect(srv.isRunning, isTrue);
@@ -39,7 +42,8 @@ void main() {
       expect(decoded['height'], 1080);
       expect(decoded['fps'], 60);
       expect(decoded['bitrateKbps'], 8000);
-      expect(fetched, isTrue);
+      await fetched.future.timeout(const Duration(seconds: 2));
+      expect(fetched.isCompleted, isTrue);
     } finally {
       client.close(force: true);
       await srv.stop();

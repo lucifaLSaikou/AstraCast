@@ -51,11 +51,11 @@ class IosBroadcastConfigServer {
     srv.listen((HttpRequest req) async {
       try {
         if (req.uri.path == '/config') {
+          _onFetched?.call();
           req.response.statusCode = HttpStatus.ok;
           req.response.headers.contentType = ContentType.json;
           req.response.write(_payloadJson);
           await req.response.close();
-          _onFetched?.call();
         } else {
           req.response.statusCode = HttpStatus.notFound;
           await req.response.close();

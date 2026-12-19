@@ -98,5 +98,13 @@ embed_phase.dst_path = ''
 build_file = embed_phase.add_file_reference(ext_target.product_reference)
 build_file.settings = { 'ATTRIBUTES' => ['RemoveHeadersOnCopy'] }
 
+# CRITICAL for Xcode 15/16 + Flutter: place "Embed Foundation Extensions" BEFORE "Thin Binary"
+# to avoid the infamous `Thin Binary -> ProcessInfoPlistFile -> Copy .appex` dependency cycle.
+thin_idx = runner_target.build_phases.index { |p| p.respond_to?(:name) && p.name == 'Thin Binary' }
+if thin_idx
+  runner_target.build_phases.delete(embed_phase)
+  runner_target.build_phases.insert(thin_idx, embed_phase)
+end
+
 project.save
 puts "[add_ios_broadcast_ext] Successfully added and embedded #{ext_name}.appex (Zero App Group)."
