@@ -74,11 +74,10 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
         ? QualityPreset.relaySmooth
         : current;
     _useNativeWin = widget.controller.preferNativeWinCapture &&
-        widget.controller.isWindowsNativeAvailable &&
-        widget.controller.isConnectedToLocalHost;
+        widget.controller.canUseWindowsNativeAnywhere;
     _syncDefaultSelections();
-    if (Platform.isWindows) {
-      // Load WebRTC desktop sources asynchronously after dialog opens so UI never blocks.
+    if (Platform.isWindows && !_useNativeWin) {
+      // Only enumerate flutter_webrtc sources when native DXGI+NVENC pipeline is disabled.
       widget.controller.refreshWebRtcDesktopSources().then((_) {
         if (mounted) {
           setState(() => _syncDefaultSelections());
@@ -215,9 +214,7 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
 
   @override
   Widget build(BuildContext context) {
-    final canUseNativeWin = Platform.isWindows &&
-        widget.controller.isWindowsNativeAvailable &&
-        widget.controller.isConnectedToLocalHost;
+    final canUseNativeWin = widget.controller.canUseWindowsNativeAnywhere;
     final activeNative = _useNativeWin && canUseNativeWin;
     final twoCols = MediaQuery.sizeOf(context).width >= 580;
 
@@ -342,10 +339,8 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                           ),
                           Text(
                             canUseNativeWin
-                                ? '已就绪 · 1080p60 硬件编码 ~1.8ms 极低 CPU 占用'
-                                : (widget.controller.isConnectedToLocalHost
-                                    ? '未加载 astracast_capture.dll，使用标准 WebRTC 60fps 采集'
-                                    : '云端中继模式使用标准 WebRTC 60fps 推流，支持任意显示器与窗口'),
+                                ? '已就绪 · 本地主机与云端中继均走 DXGI + NVENC (~1.8ms 极低 CPU 占用)'
+                                : '未加载 astracast_capture.dll，使用标准 WebRTC 60fps 采集',
                             style: const TextStyle(
                               fontSize: 11.5,
                               color: AstraColors.stardustSecondary,

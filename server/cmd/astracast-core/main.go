@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"astracast-core/internal/bridge"
 	"astracast-core/internal/discovery"
 	"astracast-core/internal/ingest"
 	"astracast-core/internal/protocol"
@@ -22,7 +23,7 @@ import (
 )
 
 func main() {
-	mode := flag.String("mode", "host", "server mode: host (embedded LAN/direct host) or relay (dedicated cloud SFU)")
+	mode := flag.String("mode", "host", "server mode: host (embedded LAN/direct host), relay (dedicated cloud SFU), or edge-push (Windows native encoder WebRTC bridge)")
 	addr := flag.String("addr", ":7788", "HTTP/WebSocket listen address")
 	publicIP := flag.String("public-ip", "", "public IPv4 for NAT 1:1 ICE mapping (recommended for cloud relay mode)")
 	udpRange := flag.String("udp-range", "", "optional WebRTC UDP port range e.g. 50000-50100")
@@ -34,6 +35,13 @@ func main() {
 	noDiscovery := flag.Bool("no-discovery", false, "disable LAN UDP room discovery broadcaster")
 	enableIngest := flag.Bool("native-ingest", true, "enable local loopback native hardware encoder ingest TCP listener")
 	flag.Parse()
+
+	if *mode == "edge-push" {
+		if err := bridge.RunEdgePush(); err != nil {
+			log.Fatalf("[astracast-core] edge-push failed: %v", err)
+		}
+		return
+	}
 
 	var iceServers []protocol.IceServerConfig
 	for _, raw := range strings.Split(*stunURLs, ",") {

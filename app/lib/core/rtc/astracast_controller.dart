@@ -6,6 +6,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../discovery/lan_radar.dart';
+import '../host/edge_push_bridge.dart';
 import '../host/embedded_host_manager.dart';
 import '../models/astra_models.dart';
 import '../native_bridge/mobile_capture_channel.dart';
@@ -28,6 +29,7 @@ class AstraCastController extends ChangeNotifier {
   final SignalingClient _signaling = SignalingClient();
   final LanRadarService _lanRadar = LanRadarService();
   final EmbeddedHostManager _hostManager = EmbeddedHostManager();
+  final EdgePushBridge _edgeBridge = EdgePushBridge();
   final WindowsNativeCaptureBridge _winCapture = WindowsNativeCaptureBridge();
 
   final RTCVideoRenderer remoteRenderer = RTCVideoRenderer();
@@ -84,6 +86,10 @@ class AstraCastController extends ChangeNotifier {
 
   bool get isEmbeddedHostRunning => _hostManager.isRunning;
   bool get isWindowsNativeAvailable => _winCapture.isAvailable;
+  bool get canUseWindowsNativeAnywhere =>
+      Platform.isWindows &&
+      _winCapture.isAvailable &&
+      (isConnectedToLocalHost || _hostManager.resolveCoreBinaryPath() != null);
   bool get shouldPauseShader => ecoShaderMode && (watchingStream != null || isPublishing);
   int get signalingRttMs => _signaling.rttMs;
 
@@ -405,13 +411,116 @@ class AstraCastController extends ChangeNotifier {
     lastError = null;
     final useNativeWin = Platform.isWindows &&
         (forceUseNativeWindows ?? preferNativeWinCapture) &&
-        _winCapture.isAvailable &&
-        isConnectedToLocalHost;
+        canUseWindowsNativeAnywhere;
 
     if (useNativeWin) {
-      await _startWindowsNativeHardwareShare(p, windowsSource);
+      if (isConnectedToLocalHost) {
+        await _startWindowsNativeHardwareShare(p, windowsSource);
+      } else {
+        await _startWindowsRemoteHardwareShare(p, windowsSource);
+      }
     } else {
       await _startWebRtcScreenShare(p, desktopSource);
+    }
+  }
+
+  /// Streams Windows C++20 DXGI+NVENC directly to ANY remote cloud relay SFU via `edge-push`.
+  Future<void> _startWindowsRemoteHardwareShare(
+    QualityPreset preset,
+    CaptureSourceInfo? chosenSource,
+  ) async {
+    refreshWindowsSources();
+    final source = chosenSource ??
+        (winSources.isNotEmpty
+            ? winSources.firstWhere((s) => !s.isWindow && s.isPrimary, orElse: () => winSources.first)
+            : const CaptureSourceInfo(
+                isWindow: false,
+                adapterIndex: 0,
+                outputIndex: 0,
+                hwnd: 0,
+                width: 1920,
+                height: 1080,
+                isPrimary: true,
+                name: '主显示器',
+              ));
+
+    final coreBin = _hostManager.resolveCoreBinaryPath();
+    if (coreBin == null) {
+      lastError = '未找到 astracast-core.exe，无法启用云端硬件直推桥接';
+      notifyListeners();
+      return;
+    }
+
+    statusNotice = '正在启动 RTX/DXGI 硬件编码并连接云端 SFU...';
+    notifyListeners();
+
+    try {
+      final resp = await _signaling.request('stream.publish.start', {
+        'title': source.name,
+        'sourceType': source.isWindow ? 'window' : 'screen',
+        'width': preset.width,
+        'height': preset.height,
+        'fps': preset.fps,
+        'maxBitrateKbps': preset.bitrateKbps,
+        'codec': 'H264',
+        'encoderName': 'Windows Hardware MFT (NVENC/QSV/AMF)',
+        'mode': 'webrtc',
+      });
+
+      final payload = resp.payload as Map<String, dynamic>;
+      final streamMap = payload['stream'] as Map<String, dynamic>;
+      final streamId = streamMap['streamId'] as String;
+      activePublishStreamId = streamId;
+
+      _edgeBridge.onIceCandidate = (cand) {
+        _signaling.send('webrtc.ice', {
+          'role': 'publish',
+          'streamId': streamId,
+          'candidate': cand,
+        });
+      };
+      _edgeBridge.onError = (msg) {
+        lastError = '云端推流桥接错误：$msg';
+        notifyListeners();
+      };
+
+      final ready = await _edgeBridge.start(
+        coreBinaryPath: coreBin,
+        iceServers: _iceServers,
+      );
+
+      final parts = ready.ingestAddr.split(':');
+      if (parts.length != 2) {
+        throw Exception('无效的边缘推流地址: ${ready.ingestAddr}');
+      }
+      final started = _winCapture.startStream(
+        source: source,
+        preset: preset,
+        ingestHost: parts[0],
+        ingestPort: int.tryParse(parts[1]) ?? 0,
+        ingestToken: ready.ingestToken,
+      );
+      if (!started) {
+        final st = _winCapture.getStats();
+        throw Exception(st?.lastError.isNotEmpty == true ? st!.lastError : '无法启动本地硬件编码器');
+      }
+
+      _signaling.send('webrtc.offer', {
+        'role': 'publish',
+        'streamId': streamId,
+        'type': 'offer',
+        'sdp': ready.offerSdp,
+      });
+
+      isPublishing = true;
+      isNativeHardwarePublishing = true;
+      statusNotice = null;
+      notifyListeners();
+    } catch (e) {
+      await stopScreenShare();
+      lastError = e.toString().replaceFirst('Exception: ', '');
+      statusNotice = null;
+      notifyListeners();
     }
   }
 
@@ -694,6 +803,7 @@ class AstraCastController extends ChangeNotifier {
     if (isNativeHardwarePublishing) {
       _winCapture.stopStream();
     }
+    await _edgeBridge.stop();
     isNativeHardwarePublishing = false;
 
     if (_pubPC != null) {
@@ -810,6 +920,9 @@ class AstraCastController extends ChangeNotifier {
       case 'stream.request_keyframe':
         if (isNativeHardwarePublishing) {
           _winCapture.requestKeyframe();
+          if (_edgeBridge.isRunning) {
+            _edgeBridge.requestKeyframe();
+          }
         }
         break;
 
@@ -822,10 +935,15 @@ class AstraCastController extends ChangeNotifier {
       case 'webrtc.answer':
         if (msg.payload is Map<String, dynamic>) {
           final map = msg.payload as Map<String, dynamic>;
-          if (map['role'] == 'publish' && _pubPC != null) {
-            await _pubPC!.setRemoteDescription(
-              RTCSessionDescription(map['sdp'] as String? ?? '', 'answer'),
-            );
+          if (map['role'] == 'publish') {
+            final ansSdp = map['sdp'] as String? ?? '';
+            if (_edgeBridge.isRunning) {
+              _edgeBridge.setRemoteAnswer(ansSdp);
+            } else if (_pubPC != null) {
+              await _pubPC!.setRemoteDescription(
+                RTCSessionDescription(ansSdp, 'answer'),
+              );
+            }
           }
         }
         break;
@@ -935,8 +1053,12 @@ class AstraCastController extends ChangeNotifier {
     );
 
     try {
-      if (role == 'publish' && _pubPC != null) {
-        await _pubPC!.addCandidate(candidate);
+      if (role == 'publish') {
+        if (_edgeBridge.isRunning) {
+          _edgeBridge.addIceCandidate(candMap);
+        } else if (_pubPC != null) {
+          await _pubPC!.addCandidate(candidate);
+        }
       } else if (role == 'subscribe' && _subPC != null) {
         await _subPC!.addCandidate(candidate);
       }
