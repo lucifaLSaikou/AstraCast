@@ -454,7 +454,7 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                     Expanded(
                       child: Text(
                         Platform.isIOS
-                            ? 'iOS 将通过 ReplayKit 系统广播扩展与 VideoToolbox 硬件编码器共享全屏画面，点击下方按钮后请在系统弹窗确认「开始直播」。'
+                            ? 'iOS 将自动检测可用录屏通道：含广播扩展时支持全系统共享，免 Mac 侧载版将自动启用安全的内置 ReplayKit 录屏模式并弹出系统授权确认。'
                             : 'Android 将先弹出系统录屏授权确认（请点击「立即开始」），随后自动启动前台保活服务与 MediaCodec 硬件编码器。',
                         style: const TextStyle(
                           fontSize: 12.5,

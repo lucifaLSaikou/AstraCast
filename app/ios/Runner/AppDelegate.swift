@@ -5,7 +5,6 @@ import UIKit
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let captureChannelName = "com.astracast/capture"
-  private let broadcastExtensionBundleId = "com.astracast.astracast.AstraBroadcastExtension"
   private let stopDarwinNotification = "com.astracast.broadcast.stop" as CFString
 
   override func application(
@@ -30,11 +29,10 @@ import UIKit
       switch call.method {
       case "prepareScreenCapture":
         result(true)
+      case "checkIosBroadcastReady":
+        result(self.hasValidBroadcastExtensionAndAppGroup())
       case "showIosBroadcastPicker":
-        DispatchQueue.main.async {
-          let triggered = self.presentSystemBroadcastPicker()
-          result(triggered)
-        }
+        result(false)
       case "stopScreenCapture":
         CFNotificationCenterPostNotification(
           CFNotificationCenterGetDarwinNotifyCenter(),
@@ -50,18 +48,26 @@ import UIKit
     }
   }
 
-  /// Programmatically opens the iOS ReplayKit system broadcast sheet pinned to AstraBroadcastExtension.
-  private func presentSystemBroadcastPicker() -> Bool {
-    let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
-    picker.preferredExtension = broadcastExtensionBundleId
-    picker.showsMicrophoneButton = false
-
-    for subview in picker.subviews {
-      if let button = subview as? UIButton {
-        button.sendActions(for: .allTouchEvents)
-        return true
-      }
+  /// Verifies BOTH an active provisioned App Group container AND an embedded Broadcast
+  /// Upload Extension (.appex). Calling flutter_webrtc's `deviceId: 'broadcast'` without
+  /// a valid App Group container causes a NULL pointer crash inside FlutterSocketConnection.
+  private func hasValidBroadcastExtensionAndAppGroup() -> Bool {
+    guard let groupId = Bundle.main.object(forInfoDictionaryKey: "RTCAppGroupIdentifier") as? String,
+          !groupId.isEmpty,
+          FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId) != nil else {
+      return false
     }
-    return false
+
+    guard let plugInsURL = Bundle.main.builtInPlugInsURL,
+          let items = try? FileManager.default.contentsOfDirectory(
+            at: plugInsURL,
+            includingPropertiesForKeys: nil
+          ) else {
+      return false
+    }
+
+    return items.contains { url in
+      url.pathExtension == "appex" && url.lastPathComponent.localizedCaseInsensitiveContains("Broadcast")
+    }
   }
 }

@@ -20,6 +20,18 @@ class MobileCaptureChannel {
     return ok ?? false;
   }
 
+  /// Returns true ONLY when the iOS app has both a provisioned App Group container
+  /// and an embedded ReplayKit Broadcast Upload Extension (.appex).
+  static Future<bool> isIosBroadcastExtensionReady() async {
+    if (!Platform.isIOS) return false;
+    try {
+      final ready = await _channel.invokeMethod<bool>('checkIosBroadcastReady');
+      return ready ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Triggers the native iOS RPSystemBroadcastPickerView modal so the user can
   /// launch AstraBroadcastExtension with one tap.
   static Future<bool> showIosBroadcastPicker() async {

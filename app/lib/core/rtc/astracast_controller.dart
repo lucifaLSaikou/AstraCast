@@ -667,18 +667,29 @@ class AstraCastController extends ChangeNotifier {
           title: 'AstraCast 星穹映界正在共享屏幕',
           description: '${preset.title} (${preset.width}x${preset.height} @ ${preset.fps}fps)',
         );
-        constraints = <String, dynamic>{
-          'audio': false,
-          'video': {
-            'deviceId': 'broadcast',
-            'mandatory': {
-              'minWidth': preset.width,
-              'minHeight': preset.height,
-              'minFrameRate': preset.fps,
+        // CRITICAL: Only pass `deviceId: 'broadcast'` when an actual Broadcast Upload Extension
+        // and valid App Group container exist. Otherwise flutter_webrtc's FlutterSocketConnection
+        // dereferences a NULL container URL and crashes with SIGSEGV on free sideloaded IPAs.
+        final hasBroadcastExt = await MobileCaptureChannel.isIosBroadcastExtensionReady();
+        if (hasBroadcastExt) {
+          constraints = <String, dynamic>{
+            'audio': false,
+            'video': {
+              'deviceId': 'broadcast',
+              'mandatory': {
+                'minWidth': preset.width,
+                'minHeight': preset.height,
+                'minFrameRate': preset.fps,
+              },
             },
-          },
-        };
-        unawaited(MobileCaptureChannel.showIosBroadcastPicker());
+          };
+        } else {
+          // Safe built-in RPScreenRecorder mode (no App Group or Broadcast Extension required).
+          constraints = <String, dynamic>{
+            'audio': false,
+            'video': true,
+          };
+        }
       } else {
         constraints = <String, dynamic>{
           'audio': false,
