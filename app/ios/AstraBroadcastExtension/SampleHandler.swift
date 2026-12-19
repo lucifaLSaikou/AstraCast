@@ -569,7 +569,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
           firstBrace <= lastBrace else {
       return .failure(.message("未在配置响应中找到 JSON(bodyLen=\(rawBody.count))"))
     }
-    let jsonBody = rawBody.subdata(in: firstBrace...lastBrace)
+    let jsonBody = rawBody.subdata(in: firstBrace..<(lastBrace + 1))
     do {
       let cfg = try JSONDecoder().decode(BroadcastConfig.self, from: jsonBody)
       return .success(cfg)
