@@ -1,0 +1,85 @@
+package ingest
+
+import (
+	"encoding/binary"
+	"net"
+	"testing"
+	"time"
+)
+
+func TestTCPIngestRoundTripAndKeyframeSignal(t *testing.T) {
+	srv, err := NewServer()
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	defer srv.Close()
+
+	gotFrame := make(chan EncodedFrame, 1)
+	sess := &Session{
+		StreamID: "st_test",
+		Token:    "secret_token_123",
+		OnFrame: func(f EncodedFrame) {
+			gotFrame <- f
+		},
+	}
+	srv.Register(sess)
+
+	conn, err := net.DialTimeout("tcp4", srv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial failed: %v", err)
+	}
+	defer conn.Close()
+
+	// Send handshake
+	tok := []byte(sess.Token)
+	var tokLen [2]byte
+	binary.LittleEndian.PutUint16(tokLen[:], uint16(len(tok)))
+	if _, err := conn.Write(tokLen[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(tok); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send a fake Annex-B IDR frame
+	payload := []byte{0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21}
+	var hdr [FrameHeaderSize]byte
+	binary.LittleEndian.PutUint32(hdr[0:4], FrameMagic)
+	hdr[4] = FlagKeyframe
+	hdr[5] = 0
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(len(payload)))
+	binary.LittleEndian.PutUint32(hdr[12:16], 16667)
+
+	if _, err := conn.Write(hdr[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case f := <-gotFrame:
+		if !f.IsKeyframe {
+			t.Fatalf("expected keyframe flag")
+		}
+		if len(f.Data) != len(payload) {
+			t.Fatalf("expected payload len %d, got %d", len(payload), len(f.Data))
+		}
+		if f.Duration != 16667*time.Microsecond {
+			t.Fatalf("unexpected duration: %v", f.Duration)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for ingested frame")
+	}
+
+	// Verify reverse keyframe request byte ('K') arrives at encoder socket
+	sess.RequestKeyframe()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var ctrl [1]byte
+	if _, err := conn.Read(ctrl[:]); err != nil {
+		t.Fatalf("failed to read keyframe signal: %v", err)
+	}
+	if ctrl[0] != CtrlReqKeyframe {
+		t.Fatalf("expected ctrl byte %q, got %q", CtrlReqKeyframe, ctrl[0])
+	}
+}

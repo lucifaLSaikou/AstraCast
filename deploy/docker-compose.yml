@@ -1,0 +1,40 @@
+services:
+  astracast-relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: astracast-relay
+    restart: unless-stopped
+    ports:
+      - "7788:7788/tcp"
+      - "50000-50100:50000-50100/udp"
+    command:
+      - "--mode=relay"
+      - "--addr=:7788"
+      - "--public-ip=${ASTRA_PUBLIC_IP:-}"
+      - "--udp-range=50000-50100"
+      - "--stun=stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302"
+      - "--turn=${ASTRA_TURN_URL:-}"
+      - "--turn-user=${ASTRA_TURN_USER:-}"
+      - "--turn-pass=${ASTRA_TURN_PASS:-}"
+      - "--no-discovery"
+      - "--native-ingest=false"
+
+  # Optional Coturn TURN server for strict symmetric NAT / enterprise firewall traversal.
+  # Enable via: docker compose --profile turn up -d
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    container_name: astracast-coturn
+    profiles: ["turn"]
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - "-n"
+      - "--log-file=stdout"
+      - "--listening-port=3478"
+      - "--min-port=49160"
+      - "--max-port=49200"
+      - "--realm=${ASTRA_TURN_REALM:-astracast.local}"
+      - "--lt-cred-mech"
+      - "--user=${ASTRA_TURN_USER:-astra}:${ASTRA_TURN_PASS:-astracast2026}"
+      - "--external-ip=${ASTRA_PUBLIC_IP:-}"

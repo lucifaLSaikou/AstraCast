@@ -1,0 +1,28 @@
+name: astracast
+description: "AstraCast（星穹映界）— 跨平台超清低延迟 1080p60fps 宇宙星空主题屏幕共享软件"
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.3
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  cupertino_icons: ^1.0.8
+  flutter_webrtc: ^1.2.1
+  web_socket_channel: ^3.0.3
+  ffi: ^2.1.4
+  shared_preferences: ^2.5.3
+  qr_flutter: ^4.1.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  shaders:
+    - shaders/astra_nebula.frag

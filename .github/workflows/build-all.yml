@@ -1,0 +1,110 @@
+name: AstraCast Multi-Platform Build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  server-go:
+    name: Build & Test astracast-core (Go SFU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - working-directory: server
+        run: |
+          go test -race -v ./...
+          mkdir -p bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o bin/astracast-core-linux-amd64 ./cmd/astracast-core
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o bin/astracast-core-windows-amd64.exe ./cmd/astracast-core
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astracast-core-binaries
+          path: server/bin/
+
+  windows-app:
+    name: Build Windows Desktop App + Native Capture Engine
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - name: Build Go embedded host core
+        working-directory: server
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+          go build -ldflags="-s -w" -o bin\astracast-core.exe .\cmd\astracast-core
+      - name: Build Windows C++20 DXGI+NVENC Capture DLL
+        shell: pwsh
+        run: |
+          cmake -S native/windows_capture -B native/windows_capture/build -A x64
+          cmake --build native/windows_capture/build --config Release
+          Copy-Item -Force native\windows_capture\build\Release\astracast_capture.dll native\windows_capture\build\astracast_capture.dll
+      - name: Build Flutter Windows Release
+        working-directory: app
+        shell: pwsh
+        run: |
+          flutter pub get
+          flutter test
+          flutter build windows --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astracast-windows-x64
+          path: app/build/windows/x64/runner/Release/
+
+  android-app:
+    name: Build Android Release APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - working-directory: app
+        run: |
+          flutter pub get
+          flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astracast-android-apk
+          path: app/build/app/outputs/flutter-apk/app-release.apk
+
+  ios-app:
+    name: Build iOS Unsigned IPA (macOS)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - name: Install Flutter dependencies & build unsigned iOS Runner.app
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign
+      - name: Package AstraCast-unsigned.ipa
+        working-directory: app/build/ios
+        run: |
+          rm -rf Payload AstraCast-unsigned.ipa
+          mkdir -p Payload
+          cp -R iphoneos/Runner.app Payload/Runner.app
+          COPYFILE_DISABLE=1 zip -qr AstraCast-unsigned.ipa Payload
+          ls -lh AstraCast-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astracast-ios-ipa
+          path: app/build/ios/AstraCast-unsigned.ipa

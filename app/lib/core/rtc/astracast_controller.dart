@@ -1,0 +1,997 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../discovery/lan_radar.dart';
+import '../host/embedded_host_manager.dart';
+import '../models/astra_models.dart';
+import '../native_bridge/mobile_capture_channel.dart';
+import '../native_bridge/win_capture_ffi.dart';
+import '../protocol/signaling_client.dart';
+import 'sdp_optimizer.dart';
+
+enum AstraConnectionState {
+  disconnected,
+  connecting,
+  inRoom,
+}
+
+class AstraCastController extends ChangeNotifier {
+  AstraCastController({
+    this.enableLanRadar = true,
+  });
+
+  final bool enableLanRadar;
+  final SignalingClient _signaling = SignalingClient();
+  final LanRadarService _lanRadar = LanRadarService();
+  final EmbeddedHostManager _hostManager = EmbeddedHostManager();
+  final WindowsNativeCaptureBridge _winCapture = WindowsNativeCaptureBridge();
+
+  final RTCVideoRenderer remoteRenderer = RTCVideoRenderer();
+  final RTCVideoRenderer localPreviewRenderer = RTCVideoRenderer();
+
+  StreamSubscription<SignalingMessage>? _sigSub;
+  StreamSubscription<bool>? _connSub;
+  StreamSubscription<List<DiscoveryBeacon>>? _radarSub;
+  Timer? _statsTimer;
+
+  // User preferences
+  String displayName = _defaultDisplayName();
+  QualityPreset selectedPreset = QualityPreset.ultra;
+  String savedRelayAddress = '';
+  bool ecoShaderMode = true;
+  bool preferNativeWinCapture = true;
+
+  // Session state
+  AstraConnectionState connectionState = AstraConnectionState.disconnected;
+  String? peerId;
+  String serverMode = 'host';
+  String connectedServerAddress = '';
+  List<String> hostLocalIps = const [];
+  int hostPort = 7788;
+  List<IceServerEntry> _iceServers = const [];
+  RoomSnapshot? currentRoom;
+  List<DiscoveryBeacon> discoveredRooms = const [];
+  String? statusNotice;
+  String? lastError;
+
+  // Publishing state
+  bool isPublishing = false;
+  bool isNativeHardwarePublishing = false;
+  String? activePublishStreamId;
+  RTCPeerConnection? _pubPC;
+  MediaStream? _localMediaStream;
+  StreamTelemetry publishTelemetry = const StreamTelemetry();
+  List<CaptureSourceInfo> winSources = const [];
+  int _prevPubBytes = 0;
+  int _prevPubStatsTs = 0;
+
+  // Viewing state
+  StreamInfo? watchingStream;
+  RTCPeerConnection? _subPC;
+  bool isViewerConnected = false;
+  StreamTelemetry viewerTelemetry = const StreamTelemetry();
+  int _prevSubBytes = 0;
+  int _prevSubStatsTs = 0;
+
+  bool _initialized = false;
+  bool _renderersReady = false;
+  bool _disposed = false;
+
+  bool get isEmbeddedHostRunning => _hostManager.isRunning;
+  bool get isWindowsNativeAvailable => _winCapture.isAvailable;
+  bool get shouldPauseShader => ecoShaderMode && (watchingStream != null || isPublishing);
+  int get signalingRttMs => _signaling.rttMs;
+
+  bool get isConnectedToLocalHost {
+    if (_hostManager.isRunning) return true;
+    final lower = connectedServerAddress.toLowerCase();
+    return lower.startsWith('127.0.0.1') || lower.startsWith('localhost');
+  }
+
+  String get currentPlatformTag {
+    if (Platform.isWindows) return 'windows';
+    if (Platform.isIOS) return 'ios';
+    if (Platform.isAndroid) return 'android';
+    return 'windows';
+  }
+
+  /// Shareable LAN/Relay address for inviting friends into the current room.
+  String get shareableServerHost {
+    if (isConnectedToLocalHost && hostLocalIps.isNotEmpty) {
+      return '${hostLocalIps.first}:$hostPort';
+    }
+    return connectedServerAddress;
+  }
+
+  String get shareableInviteUri {
+    final code = currentRoom?.roomCode ?? '';
+    if (code.isEmpty || shareableServerHost.isEmpty) return '';
+    return 'astra://$shareableServerHost/$code';
+  }
+
+  static String _defaultDisplayName() {
+    try {
+      if (Platform.isWindows) {
+        final h = Platform.localHostname.trim();
+        if (h.isNotEmpty) return h;
+      }
+    } catch (_) {}
+    if (Platform.isIOS) return 'iPhone 星航员';
+    if (Platform.isAndroid) return 'Android 星航员';
+    return '星穹舰长';
+  }
+
+  Future<void> initialize({bool initRenderers = true}) async {
+    if (_initialized) return;
+    _initialized = true;
+
+    await _loadPrefs();
+
+    if (initRenderers) {
+      try {
+        await remoteRenderer.initialize();
+        await localPreviewRenderer.initialize();
+        _renderersReady = true;
+      } catch (_) {
+        _renderersReady = false;
+      }
+    }
+
+    if (Platform.isWindows) {
+      _winCapture.tryLoad();
+      refreshWindowsSources();
+    }
+
+    _sigSub = _signaling.messages.listen(_onSignalingMessage);
+    _connSub = _signaling.connectionChanges.listen((connected) {
+      if (!connected && connectionState != AstraConnectionState.disconnected) {
+        _handleUnexpectedDisconnect();
+      }
+    });
+
+    if (enableLanRadar) {
+      _radarSub = _lanRadar.roomsStream.listen((rooms) {
+        discoveredRooms = rooms;
+        notifyListeners();
+      });
+      await _lanRadar.start();
+    }
+
+    _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      _pollTelemetry();
+    });
+    notifyListeners();
+  }
+
+  Future<void> _loadPrefs() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      displayName = prefs.getString('astra_display_name') ?? displayName;
+      selectedPreset = QualityPreset.fromId(prefs.getString('astra_quality_preset'));
+      savedRelayAddress = prefs.getString('astra_relay_addr') ?? '';
+      ecoShaderMode = prefs.getBool('astra_eco_shader') ?? true;
+      preferNativeWinCapture = prefs.getBool('astra_prefer_native_win') ?? true;
+    } catch (_) {}
+  }
+
+  Future<void> updatePreferences({
+    String? newDisplayName,
+    QualityPreset? newPreset,
+    String? newRelayAddress,
+    bool? newEcoShaderMode,
+    bool? newPreferNativeWin,
+  }) async {
+    if (newDisplayName != null && newDisplayName.trim().isNotEmpty) {
+      displayName = newDisplayName.trim();
+    }
+    if (newPreset != null) {
+      selectedPreset = newPreset;
+      // Dynamically adjust bitrate if native Windows encoder is currently running!
+      if (isPublishing && isNativeHardwarePublishing) {
+        _winCapture.setBitrateKbps(newPreset.bitrateKbps);
+      }
+    }
+    if (newRelayAddress != null) {
+      savedRelayAddress = newRelayAddress.trim();
+    }
+    if (newEcoShaderMode != null) {
+      ecoShaderMode = newEcoShaderMode;
+    }
+    if (newPreferNativeWin != null) {
+      preferNativeWinCapture = newPreferNativeWin;
+    }
+    notifyListeners();
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('astra_display_name', displayName);
+      await prefs.setString('astra_quality_preset', selectedPreset.id);
+      await prefs.setString('astra_relay_addr', savedRelayAddress);
+      await prefs.setBool('astra_eco_shader', ecoShaderMode);
+      await prefs.setBool('astra_prefer_native_win', preferNativeWinCapture);
+    } catch (_) {}
+  }
+
+  void refreshWindowsSources() {
+    if (!Platform.isWindows) return;
+    winSources = _winCapture.listSources();
+    notifyListeners();
+  }
+
+  void clearError() {
+    lastError = null;
+    notifyListeners();
+  }
+
+  /// Windows Host Mode: spawns local embedded `astracast-core.exe` SFU and creates a room.
+  Future<void> createLocalHostRoom({
+    required String roomName,
+    String password = '',
+  }) async {
+    lastError = null;
+    statusNotice = '正在点燃本地星域主机引擎...';
+    connectionState = AstraConnectionState.connecting;
+    notifyListeners();
+
+    try {
+      final boundPort = await _hostManager.startHost(preferredPort: 7788);
+      await _connectAndCreateRoom(
+        serverAddress: '127.0.0.1:$boundPort',
+        roomName: roomName,
+        password: password,
+      );
+    } catch (e) {
+      await _hostManager.stopHost();
+      connectionState = AstraConnectionState.disconnected;
+      lastError = e.toString().replaceFirst('Exception: ', '');
+      statusNotice = null;
+      notifyListeners();
+    }
+  }
+
+  /// Relay Mode: creates a room on an external `astracast-core` server (works on Win/Android/iOS).
+  Future<void> createRelayRoom({
+    required String serverAddress,
+    required String roomName,
+    String password = '',
+  }) async {
+    lastError = null;
+    statusNotice = '正在连接星域中继服务器...';
+    connectionState = AstraConnectionState.connecting;
+    notifyListeners();
+
+    try {
+      await updatePreferences(newRelayAddress: serverAddress);
+      await _connectAndCreateRoom(
+        serverAddress: serverAddress,
+        roomName: roomName,
+        password: password,
+      );
+    } catch (e) {
+      connectionState = AstraConnectionState.disconnected;
+      lastError = e.toString().replaceFirst('Exception: ', '');
+      statusNotice = null;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _connectAndCreateRoom({
+    required String serverAddress,
+    required String roomName,
+    required String password,
+  }) async {
+    final welcome = await _signaling.connect(serverAddress);
+    _applyWelcome(serverAddress, welcome.payload);
+
+    final resp = await _signaling.request('room.create', {
+      'roomName': roomName.trim().isEmpty ? '$displayName 的星域' : roomName.trim(),
+      'displayName': displayName,
+      'platform': currentPlatformTag,
+      'password': password,
+    });
+
+    if (resp.payload is Map<String, dynamic>) {
+      currentRoom = RoomSnapshot.fromJson(resp.payload as Map<String, dynamic>);
+    }
+    connectionState = AstraConnectionState.inRoom;
+    statusNotice = null;
+    notifyListeners();
+  }
+
+  /// Joins any Host or Relay room by server address + 6-character Star Code.
+  Future<void> joinRoom({
+    required String serverAddress,
+    required String roomCode,
+    String password = '',
+  }) async {
+    lastError = null;
+    statusNotice = '正在跃迁至目标星域...';
+    connectionState = AstraConnectionState.connecting;
+    notifyListeners();
+
+    try {
+      final welcome = await _signaling.connect(serverAddress);
+      _applyWelcome(serverAddress, welcome.payload);
+
+      final resp = await _signaling.request('room.join', {
+        'roomCode': roomCode.trim().toUpperCase(),
+        'displayName': displayName,
+        'platform': currentPlatformTag,
+        'password': password,
+      });
+
+      if (resp.payload is Map<String, dynamic>) {
+        currentRoom = RoomSnapshot.fromJson(resp.payload as Map<String, dynamic>);
+      }
+      connectionState = AstraConnectionState.inRoom;
+      statusNotice = null;
+      notifyListeners();
+    } catch (e) {
+      await _signaling.disconnect();
+      connectionState = AstraConnectionState.disconnected;
+      lastError = e.toString().replaceFirst('Exception: ', '');
+      statusNotice = null;
+      notifyListeners();
+    }
+  }
+
+  void _applyWelcome(String serverAddress, dynamic payload) {
+    connectedServerAddress = serverAddress;
+    if (payload is Map<String, dynamic>) {
+      peerId = payload['peerId'] as String?;
+      serverMode = payload['serverMode'] as String? ?? 'host';
+      hostPort = (payload['port'] as num?)?.toInt() ?? 7788;
+      final rawIps = payload['localIps'] as List? ?? const [];
+      hostLocalIps = rawIps.map((e) => e.toString()).toList();
+      final rawIce = payload['iceServers'] as List? ?? const [];
+      _iceServers = rawIce
+          .whereType<Map<String, dynamic>>()
+          .map(IceServerEntry.fromJson)
+          .toList();
+    }
+  }
+
+  Future<void> leaveRoom() async {
+    await stopScreenShare();
+    await stopWatching();
+    if (_signaling.isConnected) {
+      _signaling.send('room.leave');
+    }
+    await _signaling.disconnect();
+    if (_hostManager.isRunning) {
+      await _hostManager.stopHost();
+    }
+    currentRoom = null;
+    connectionState = AstraConnectionState.disconnected;
+    statusNotice = null;
+    notifyListeners();
+  }
+
+  // ===========================================================================
+  // Publishing Screen Share (Windows Native DXGI+NVENC / Android / iOS / WebRTC)
+  // ===========================================================================
+
+  Future<void> startScreenShare({
+    QualityPreset? preset,
+    CaptureSourceInfo? windowsSource,
+    bool? forceUseNativeWindows,
+  }) async {
+    if (currentRoom == null) return;
+    await stopScreenShare();
+
+    final p = preset ?? selectedPreset;
+    await updatePreferences(newPreset: p);
+
+    lastError = null;
+    final useNativeWin = Platform.isWindows &&
+        (forceUseNativeWindows ?? preferNativeWinCapture) &&
+        _winCapture.isAvailable &&
+        isConnectedToLocalHost;
+
+    if (useNativeWin) {
+      await _startWindowsNativeHardwareShare(p, windowsSource);
+    } else {
+      await _startWebRtcScreenShare(p);
+    }
+  }
+
+  Future<void> _startWindowsNativeHardwareShare(
+    QualityPreset preset,
+    CaptureSourceInfo? chosenSource,
+  ) async {
+    refreshWindowsSources();
+    final source = chosenSource ??
+        (winSources.isNotEmpty
+            ? winSources.firstWhere((s) => !s.isWindow && s.isPrimary, orElse: () => winSources.first)
+            : const CaptureSourceInfo(
+                isWindow: false,
+                adapterIndex: 0,
+                outputIndex: 0,
+                hwnd: 0,
+                width: 1920,
+                height: 1080,
+                isPrimary: true,
+                name: '主显示器',
+              ));
+
+    statusNotice = '正在启动 Windows DXGI + 硬件编码管线...';
+    notifyListeners();
+
+    try {
+      final resp = await _signaling.request('stream.publish.start', {
+        'title': source.name,
+        'sourceType': source.isWindow ? 'window' : 'screen',
+        'width': preset.width,
+        'height': preset.height,
+        'fps': preset.fps,
+        'maxBitrateKbps': preset.bitrateKbps,
+        'codec': 'H264',
+        'encoderName': 'Windows Hardware MFT (NVENC/QSV/AMF)',
+        'mode': 'native_ingest',
+      });
+
+      final payload = resp.payload as Map<String, dynamic>;
+      final streamMap = payload['stream'] as Map<String, dynamic>;
+      final streamId = streamMap['streamId'] as String;
+      final ingestAddr = payload['ingestAddr'] as String? ?? '';
+      final ingestToken = payload['ingestToken'] as String? ?? '';
+
+      final parts = ingestAddr.split(':');
+      if (parts.length != 2) {
+        throw Exception('无效的本地推流管道地址: $ingestAddr');
+      }
+      final ingestHost = parts[0];
+      final ingestPort = int.tryParse(parts[1]) ?? 0;
+
+      final started = _winCapture.startStream(
+        source: source,
+        preset: preset,
+        ingestHost: ingestHost,
+        ingestPort: ingestPort,
+        ingestToken: ingestToken,
+      );
+      if (!started) {
+        final st = _winCapture.getStats();
+        _signaling.send('stream.publish.stop', {'streamId': streamId});
+        throw Exception(st?.lastError.isNotEmpty == true ? st!.lastError : '无法启动本地硬件编码器');
+      }
+
+      activePublishStreamId = streamId;
+      isPublishing = true;
+      isNativeHardwarePublishing = true;
+      statusNotice = null;
+      notifyListeners();
+    } catch (e) {
+      lastError = e.toString().replaceFirst('Exception: ', '');
+      statusNotice = null;
+      notifyListeners();
+    }
+  }
+
+  Future<void> _startWebRtcScreenShare(QualityPreset preset) async {
+    statusNotice = '正在请求屏幕共享权限...';
+    notifyListeners();
+
+    try {
+      await MobileCaptureChannel.prepareMobileScreenCapture(
+        title: 'AstraCast 星穹映界正在共享屏幕',
+        description: '${preset.title} (${preset.width}x${preset.height} @ ${preset.fps}fps)',
+      );
+
+      final constraints = <String, dynamic>{
+        'audio': false,
+        'video': Platform.isIOS
+            ? {
+                'deviceId': 'broadcast',
+                'mandatory': {
+                  'minWidth': preset.width,
+                  'minHeight': preset.height,
+                  'minFrameRate': preset.fps,
+                },
+              }
+            : {
+                'width': {'ideal': preset.width, 'max': preset.width},
+                'height': {'ideal': preset.height, 'max': preset.height},
+                'frameRate': {'ideal': preset.fps, 'max': preset.fps},
+              },
+      };
+
+      if (Platform.isIOS) {
+        unawaited(MobileCaptureChannel.showIosBroadcastPicker());
+      }
+
+      final mediaStream = await navigator.mediaDevices.getDisplayMedia(constraints);
+      final videoTracks = mediaStream.getVideoTracks();
+      if (videoTracks.isEmpty) {
+        await mediaStream.dispose();
+        throw Exception('未获取到有效的视频屏幕轨道');
+      }
+      final videoTrack = videoTracks.first;
+
+      _localMediaStream = mediaStream;
+      if (_renderersReady) {
+        localPreviewRenderer.srcObject = mediaStream;
+      }
+
+      videoTrack.onEnded = () {
+        unawaited(stopScreenShare());
+      };
+
+      final resp = await _signaling.request('stream.publish.start', {
+        'title': '$displayName 的屏幕',
+        'sourceType': 'screen',
+        'width': preset.width,
+        'height': preset.height,
+        'fps': preset.fps,
+        'maxBitrateKbps': preset.bitrateKbps,
+        'codec': 'H264',
+        'encoderName': Platform.isIOS
+            ? 'VideoToolbox H.264'
+            : (Platform.isAndroid ? 'MediaCodec H.264' : 'WebRTC H.264'),
+        'mode': 'webrtc',
+      });
+
+      final payload = resp.payload as Map<String, dynamic>;
+      final streamMap = payload['stream'] as Map<String, dynamic>;
+      final streamId = streamMap['streamId'] as String;
+      activePublishStreamId = streamId;
+
+      final pc = await createPeerConnection(_rtcConfig());
+      _pubPC = pc;
+
+      pc.onIceCandidate = (cand) {
+        if (cand.candidate == null) return;
+        _signaling.send('webrtc.ice', {
+          'role': 'publish',
+          'streamId': streamId,
+          'candidate': {
+            'candidate': cand.candidate,
+            'sdpMid': cand.sdpMid,
+            'sdpMLineIndex': cand.sdpMLineIndex,
+          },
+        });
+      };
+
+      final sender = await pc.addTrack(videoTrack, mediaStream);
+      try {
+        final params = sender.parameters;
+        params.degradationPreference = RTCDegradationPreference.MAINTAIN_FRAMERATE;
+        if (params.encodings != null && params.encodings!.isNotEmpty) {
+          params.encodings!.first.maxBitrate = preset.bitrateKbps * 1000;
+          params.encodings!.first.maxFramerate = preset.fps;
+        }
+        await sender.setParameters(params);
+      } catch (_) {
+        // Some platforms configure bitrate primarily via SDP fmtp.
+      }
+
+      final offer = await pc.createOffer({'offerToReceiveVideo': false, 'offerToReceiveAudio': false});
+      final tunedSdp = SdpOptimizer.optimizeVideoSdp(
+        offer.sdp ?? '',
+        maxBitrateKbps: preset.bitrateKbps,
+      );
+      await pc.setLocalDescription(RTCSessionDescription(tunedSdp, offer.type));
+
+      _signaling.send('webrtc.offer', {
+        'role': 'publish',
+        'streamId': streamId,
+        'type': 'offer',
+        'sdp': tunedSdp,
+      });
+
+      isPublishing = true;
+      isNativeHardwarePublishing = false;
+      statusNotice = null;
+      notifyListeners();
+    } catch (e) {
+      await stopScreenShare();
+      lastError = e.toString().replaceFirst('Exception: ', '');
+      statusNotice = null;
+      notifyListeners();
+    }
+  }
+
+  Future<void> stopScreenShare() async {
+    final streamId = activePublishStreamId;
+    activePublishStreamId = null;
+
+    if (isNativeHardwarePublishing) {
+      _winCapture.stopStream();
+    }
+    isNativeHardwarePublishing = false;
+
+    if (_pubPC != null) {
+      try {
+        await _pubPC!.close();
+      } catch (_) {}
+      _pubPC = null;
+    }
+
+    if (_localMediaStream != null) {
+      for (final t in _localMediaStream!.getTracks()) {
+        await t.stop();
+      }
+      await _localMediaStream!.dispose();
+      _localMediaStream = null;
+    }
+    if (_renderersReady) {
+      localPreviewRenderer.srcObject = null;
+    }
+
+    await MobileCaptureChannel.stopMobileScreenCapture();
+
+    if (streamId != null && _signaling.isConnected) {
+      _signaling.send('stream.publish.stop', {'streamId': streamId});
+    }
+
+    isPublishing = false;
+    publishTelemetry = const StreamTelemetry();
+    _prevPubBytes = 0;
+    _prevPubStatsTs = 0;
+    notifyListeners();
+  }
+
+  // ===========================================================================
+  // Subscribing & Viewing Streams (1080p60 Hardware Decoded Texture)
+  // ===========================================================================
+
+  Future<void> watchStream(StreamInfo stream) async {
+    if (watchingStream?.streamId == stream.streamId && _subPC != null) return;
+    await stopWatching();
+
+    watchingStream = stream;
+    isViewerConnected = false;
+    viewerTelemetry = StreamTelemetry(
+      width: stream.width,
+      height: stream.height,
+      codec: stream.codec,
+      encoderName: stream.encoderName,
+    );
+    notifyListeners();
+
+    try {
+      _signaling.send('stream.subscribe', {'streamId': stream.streamId});
+    } catch (e) {
+      lastError = '订阅视频流失败: $e';
+      notifyListeners();
+    }
+  }
+
+  Future<void> stopWatching() async {
+    final prev = watchingStream;
+    watchingStream = null;
+    isViewerConnected = false;
+
+    if (prev != null && _signaling.isConnected) {
+      _signaling.send('stream.unsubscribe', {'streamId': prev.streamId});
+    }
+
+    if (_subPC != null) {
+      try {
+        await _subPC!.close();
+      } catch (_) {}
+      _subPC = null;
+    }
+    if (_renderersReady) {
+      remoteRenderer.srcObject = null;
+    }
+
+    viewerTelemetry = const StreamTelemetry();
+    _prevSubBytes = 0;
+    _prevSubStatsTs = 0;
+    notifyListeners();
+  }
+
+  void requestViewerKeyframe() {
+    final s = watchingStream;
+    if (s == null || !_signaling.isConnected) return;
+    _signaling.send('stream.keyframe', {'streamId': s.streamId});
+  }
+
+  // ===========================================================================
+  // Signaling Event Handlers
+  // ===========================================================================
+
+  Future<void> _onSignalingMessage(SignalingMessage msg) async {
+    switch (msg.type) {
+      case 'room.state':
+        if (msg.payload is Map<String, dynamic>) {
+          final snap = RoomSnapshot.fromJson(msg.payload as Map<String, dynamic>);
+          currentRoom = snap;
+          // If the stream we were watching ended, exit viewer cleanly.
+          if (watchingStream != null) {
+            final stillLive = snap.streams.where((s) => s.streamId == watchingStream!.streamId);
+            if (stillLive.isEmpty) {
+              await stopWatching();
+            } else {
+              watchingStream = stillLive.first;
+            }
+          }
+          notifyListeners();
+        }
+        break;
+
+      case 'stream.request_keyframe':
+        if (isNativeHardwarePublishing) {
+          _winCapture.requestKeyframe();
+        }
+        break;
+
+      case 'webrtc.offer':
+        if (msg.payload is Map<String, dynamic>) {
+          await _handleIncomingSubscriberOffer(msg.payload as Map<String, dynamic>);
+        }
+        break;
+
+      case 'webrtc.answer':
+        if (msg.payload is Map<String, dynamic>) {
+          final map = msg.payload as Map<String, dynamic>;
+          if (map['role'] == 'publish' && _pubPC != null) {
+            await _pubPC!.setRemoteDescription(
+              RTCSessionDescription(map['sdp'] as String? ?? '', 'answer'),
+            );
+          }
+        }
+        break;
+
+      case 'webrtc.ice':
+        if (msg.payload is Map<String, dynamic>) {
+          await _handleIncomingIce(msg.payload as Map<String, dynamic>);
+        }
+        break;
+
+      case 'error':
+        if (msg.payload is Map<String, dynamic>) {
+          lastError = msg.payload['message']?.toString() ?? '服务端错误';
+          notifyListeners();
+        }
+        break;
+    }
+  }
+
+  Future<void> _handleIncomingSubscriberOffer(Map<String, dynamic> map) async {
+    final streamId = map['streamId'] as String? ?? '';
+    final sdp = map['sdp'] as String? ?? '';
+    if (watchingStream == null || watchingStream!.streamId != streamId) return;
+
+    if (_subPC != null) {
+      await _subPC!.close();
+      _subPC = null;
+    }
+
+    final pc = await createPeerConnection(_rtcConfig());
+    _subPC = pc;
+
+    pc.onIceCandidate = (cand) {
+      if (cand.candidate == null) return;
+      _signaling.send('webrtc.ice', {
+        'role': 'subscribe',
+        'streamId': streamId,
+        'candidate': {
+          'candidate': cand.candidate,
+          'sdpMid': cand.sdpMid,
+          'sdpMLineIndex': cand.sdpMLineIndex,
+        },
+      });
+    };
+
+    pc.onTrack = (event) {
+      if (event.track.kind == 'video' && _renderersReady) {
+        if (event.streams.isNotEmpty) {
+          remoteRenderer.srcObject = event.streams.first;
+        }
+        isViewerConnected = true;
+        notifyListeners();
+      }
+    };
+
+    pc.onAddStream = (stream) {
+      if (_renderersReady) {
+        remoteRenderer.srcObject = stream;
+      }
+      isViewerConnected = true;
+      notifyListeners();
+    };
+
+    pc.onConnectionState = (state) {
+      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+        isViewerConnected = true;
+        notifyListeners();
+      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+        isViewerConnected = false;
+        notifyListeners();
+      }
+    };
+
+    await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+    final answer = await pc.createAnswer();
+    final tunedAnswer = SdpOptimizer.optimizeVideoSdp(
+      answer.sdp ?? '',
+      maxBitrateKbps: watchingStream?.maxBitrateKbps ?? 12000,
+    );
+    await pc.setLocalDescription(RTCSessionDescription(tunedAnswer, answer.type));
+
+    _signaling.send('webrtc.answer', {
+      'role': 'subscribe',
+      'streamId': streamId,
+      'type': 'answer',
+      'sdp': tunedAnswer,
+    });
+  }
+
+  Future<void> _handleIncomingIce(Map<String, dynamic> map) async {
+    final role = map['role'] as String? ?? '';
+    final candMap = map['candidate'];
+    if (candMap is! Map<String, dynamic>) return;
+    final candidateStr = candMap['candidate'] as String?;
+    if (candidateStr == null || candidateStr.isEmpty) return;
+
+    final candidate = RTCIceCandidate(
+      candidateStr,
+      candMap['sdpMid'] as String?,
+      (candMap['sdpMLineIndex'] as num?)?.toInt(),
+    );
+
+    try {
+      if (role == 'publish' && _pubPC != null) {
+        await _pubPC!.addCandidate(candidate);
+      } else if (role == 'subscribe' && _subPC != null) {
+        await _subPC!.addCandidate(candidate);
+      }
+    } catch (_) {}
+  }
+
+  // ===========================================================================
+  // Real-time 1080p60 Telemetry Polling
+  // ===========================================================================
+
+  Future<void> _pollTelemetry() async {
+    bool changed = false;
+
+    if (isPublishing && isNativeHardwarePublishing) {
+      final st = _winCapture.getStats();
+      if (st != null) {
+        publishTelemetry = StreamTelemetry(
+          width: st.width,
+          height: st.height,
+          fps: st.fps,
+          bitrateKbps: st.bitrateKbps,
+          rttMs: _signaling.rttMs,
+          encodeMs: st.avgEncodeMs,
+          codec: 'H264',
+          encoderName: st.encoderName,
+          isHardware: st.isHardware,
+        );
+        changed = true;
+      }
+    } else if (isPublishing && _pubPC != null) {
+      try {
+        final reports = await _pubPC!.getStats();
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        for (final r in reports) {
+          if (r.type == 'outbound-rtp' && r.values['kind'] == 'video') {
+            final bytes = (r.values['bytesSent'] as num?)?.toInt() ?? 0;
+            final fps = (r.values['framesPerSecond'] as num?)?.toDouble() ?? 0;
+            final w = (r.values['frameWidth'] as num?)?.toInt() ?? selectedPreset.width;
+            final h = (r.values['frameHeight'] as num?)?.toInt() ?? selectedPreset.height;
+            double kbps = publishTelemetry.bitrateKbps;
+            if (_prevPubStatsTs > 0 && nowMs > _prevPubStatsTs && bytes >= _prevPubBytes) {
+              kbps = ((bytes - _prevPubBytes) * 8.0) / (nowMs - _prevPubStatsTs);
+            }
+            _prevPubBytes = bytes;
+            _prevPubStatsTs = nowMs;
+            publishTelemetry = StreamTelemetry(
+              width: w,
+              height: h,
+              fps: fps,
+              bitrateKbps: kbps,
+              rttMs: _signaling.rttMs,
+              codec: 'H264',
+              encoderName: Platform.isIOS
+                  ? 'VideoToolbox'
+                  : (Platform.isAndroid ? 'MediaCodec' : 'WebRTC'),
+              isHardware: true,
+            );
+            changed = true;
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (watchingStream != null && _subPC != null) {
+      try {
+        final reports = await _subPC!.getStats();
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        int rttMs = _signaling.rttMs;
+        for (final r in reports) {
+          if (r.type == 'candidate-pair' && r.values['state'] == 'succeeded') {
+            final rttSec = (r.values['currentRoundTripTime'] as num?)?.toDouble();
+            if (rttSec != null && rttSec > 0) {
+              rttMs = (rttSec * 1000).round();
+            }
+          }
+        }
+        for (final r in reports) {
+          if (r.type == 'inbound-rtp' && r.values['kind'] == 'video') {
+            final bytes = (r.values['bytesReceived'] as num?)?.toInt() ?? 0;
+            final fps = (r.values['framesPerSecond'] as num?)?.toDouble() ?? 0;
+            final w = (r.values['frameWidth'] as num?)?.toInt() ?? watchingStream!.width;
+            final h = (r.values['frameHeight'] as num?)?.toInt() ?? watchingStream!.height;
+            final lost = (r.values['packetsLost'] as num?)?.toInt() ?? 0;
+            double kbps = viewerTelemetry.bitrateKbps;
+            if (_prevSubStatsTs > 0 && nowMs > _prevSubStatsTs && bytes >= _prevSubBytes) {
+              kbps = ((bytes - _prevSubBytes) * 8.0) / (nowMs - _prevSubStatsTs);
+            }
+            _prevSubBytes = bytes;
+            _prevSubStatsTs = nowMs;
+            viewerTelemetry = StreamTelemetry(
+              width: w,
+              height: h,
+              fps: fps,
+              bitrateKbps: kbps,
+              rttMs: rttMs,
+              packetsLost: lost,
+              codec: watchingStream?.codec ?? 'H264',
+              encoderName: watchingStream?.encoderName ?? '',
+              isHardware: true,
+            );
+            changed = true;
+          }
+        }
+      } catch (_) {}
+    }
+
+    if (changed) notifyListeners();
+  }
+
+  Map<String, dynamic> _rtcConfig() {
+    final servers = _iceServers.isNotEmpty
+        ? _iceServers.map((e) => e.toRtcMap()).toList()
+        : [
+            {'urls': ['stun:stun.l.google.com:19302']},
+          ];
+    return {
+      'iceServers': servers,
+      'sdpSemantics': 'unified-plan',
+    };
+  }
+
+  void _handleUnexpectedDisconnect() {
+    unawaited(stopScreenShare());
+    unawaited(stopWatching());
+    currentRoom = null;
+    connectionState = AstraConnectionState.disconnected;
+    lastError = '与星域主机的连接已断开';
+    notifyListeners();
+  }
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) {
+      super.notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _statsTimer?.cancel();
+    _sigSub?.cancel();
+    _connSub?.cancel();
+    _radarSub?.cancel();
+    unawaited(_lanRadar.dispose());
+    unawaited(stopScreenShare());
+    unawaited(stopWatching());
+    unawaited(_signaling.dispose());
+    unawaited(_hostManager.stopHost());
+    if (_renderersReady) {
+      remoteRenderer.dispose();
+      localPreviewRenderer.dispose();
+    }
+    super.dispose();
+  }
+}

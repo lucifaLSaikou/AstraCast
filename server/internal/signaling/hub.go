@@ -1,0 +1,805 @@
+package signaling
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"astracast-core/internal/discovery"
+	"astracast-core/internal/ingest"
+	"astracast-core/internal/protocol"
+	"astracast-core/internal/sfu"
+)
+
+const (
+	Version    = "1.0.0"
+	codeChars  = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	writeWait  = 10 * time.Second
+	pongWait   = 45 * time.Second
+	pingPeriod = 20 * time.Second
+)
+
+var upgrader = websocket.Upgrader{
+	ReadBufferSize:  16 * 1024,
+	WriteBufferSize: 16 * 1024,
+	CheckOrigin:     func(r *http.Request) bool { return true },
+}
+
+// HubConfig defines runtime parameters for the signaling hub.
+type HubConfig struct {
+	ServerMode string // "host" | "relay"
+	Port       int
+	IceServers []protocol.IceServerConfig
+}
+
+type peerConn struct {
+	id          string
+	displayName string
+	platform    string
+	roomCode    string
+	ws          *websocket.Conn
+	sendCh      chan []byte
+	sendMu      sync.RWMutex
+	closed      bool
+}
+
+func (p *peerConn) sendJSON(msgType, reqID string, payload any) {
+	b, err := protocol.MustMarshalEnvelope(msgType, reqID, payload)
+	if err != nil {
+		return
+	}
+	p.sendMu.RLock()
+	defer p.sendMu.RUnlock()
+	if p.closed {
+		return
+	}
+	select {
+	case p.sendCh <- b:
+	default:
+		log.Printf("[hub] peer %s send buffer full, dropping %s", p.id, msgType)
+	}
+}
+
+func (p *peerConn) close() {
+	p.sendMu.Lock()
+	if p.closed {
+		p.sendMu.Unlock()
+		return
+	}
+	p.closed = true
+	close(p.sendCh)
+	p.sendMu.Unlock()
+	_ = p.ws.Close()
+}
+
+type activeStream struct {
+	info        protocol.StreamInfo
+	ingestToken string
+	ingestSess  *ingest.Session
+}
+
+type room struct {
+	id         string
+	code       string
+	name       string
+	password   string
+	hostPeerID string
+	members    map[string]*peerConn
+	joinedAt   map[string]int64
+	streams    map[string]*activeStream
+}
+
+func (r *room) snapshot() protocol.RoomSnapshot {
+	members := make([]protocol.MemberInfo, 0, len(r.members))
+	for id, m := range r.members {
+		members = append(members, protocol.MemberInfo{
+			PeerID:      id,
+			DisplayName: m.displayName,
+			Platform:    m.platform,
+			IsHost:      id == r.hostPeerID,
+			JoinedAtMs:  r.joinedAt[id],
+		})
+	}
+	streams := make([]protocol.StreamInfo, 0, len(r.streams))
+	for _, st := range r.streams {
+		streams = append(streams, st.info)
+	}
+	return protocol.RoomSnapshot{
+		RoomID:     r.id,
+		RoomCode:   r.code,
+		RoomName:   r.name,
+		HostPeerID: r.hostPeerID,
+		HasPass:    r.password != "",
+		Members:    members,
+		Streams:    streams,
+	}
+}
+
+// Hub coordinates WebSocket clients, rooms, SFU streams, and local native ingest.
+type Hub struct {
+	cfg    HubConfig
+	sfu    *sfu.Engine
+	ingest *ingest.Server
+
+	mu    sync.RWMutex
+	peers map[string]*peerConn
+	rooms map[string]*room // roomCode -> room
+}
+
+// NewHub constructs a Hub backed by the given SFU engine and optional local ingest server.
+func NewHub(cfg HubConfig, sfuEngine *sfu.Engine, ingestSrv *ingest.Server) *Hub {
+	return &Hub{
+		cfg:    cfg,
+		sfu:    sfuEngine,
+		ingest: ingestSrv,
+		peers:  make(map[string]*peerConn),
+		rooms:  make(map[string]*room),
+	}
+}
+
+// DiscoveryBeacons builds beacons for all active rooms so LAN peers auto-discover hosted rooms.
+func (h *Hub) DiscoveryBeacons() []protocol.DiscoveryBeacon {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	beacons := make([]protocol.DiscoveryBeacon, 0, len(h.rooms))
+	for _, r := range h.rooms {
+		hostName := "AstraHost"
+		if hostPeer, ok := r.members[r.hostPeerID]; ok && hostPeer.displayName != "" {
+			hostName = hostPeer.displayName
+		}
+		beacons = append(beacons, protocol.DiscoveryBeacon{
+			RoomCode:       r.code,
+			RoomName:       r.name,
+			HostName:       hostName,
+			HasPassword:    r.password != "",
+			MemberCount:    len(r.members),
+			StreamingCount: len(r.streams),
+		})
+	}
+	return beacons
+}
+
+// HandleWS upgrades HTTP connections to WebSocket and starts read/write pumps.
+func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
+	ws, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Printf("[hub] ws upgrade error: %v", err)
+		return
+	}
+
+	peer := &peerConn{
+		id:     "peer_" + randomHex(6),
+		ws:     ws,
+		sendCh: make(chan []byte, 128),
+	}
+
+	h.mu.Lock()
+	h.peers[peer.id] = peer
+	h.mu.Unlock()
+
+	go h.writePump(peer)
+
+	peer.sendJSON("welcome", "", protocol.WelcomePayload{
+		PeerID:     peer.id,
+		ServerMode: h.cfg.ServerMode,
+		Version:    Version,
+		IceServers: h.cfg.IceServers,
+		LocalIPs:   discovery.LocalIPv4List(),
+		Port:       h.cfg.Port,
+	})
+
+	h.readPump(peer)
+}
+
+// HandleInfo returns lightweight JSON metadata for latency probes and discovery verification.
+func (h *Hub) HandleInfo(w http.ResponseWriter, _ *http.Request) {
+	h.mu.RLock()
+	roomCount := len(h.rooms)
+	peerCount := len(h.peers)
+	h.mu.RUnlock()
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"service":    "astracast-core",
+		"version":    Version,
+		"serverMode": h.cfg.ServerMode,
+		"rooms":      roomCount,
+		"peers":      peerCount,
+		"localIps":   discovery.LocalIPv4List(),
+		"port":       h.cfg.Port,
+		"serverTsMs": time.Now().UnixMilli(),
+	})
+}
+
+func (h *Hub) writePump(p *peerConn) {
+	ticker := time.NewTicker(pingPeriod)
+	defer func() {
+		ticker.Stop()
+		_ = p.ws.Close()
+	}()
+
+	for {
+		select {
+		case msg, ok := <-p.sendCh:
+			_ = p.ws.SetWriteDeadline(time.Now().Add(writeWait))
+			if !ok {
+				_ = p.ws.WriteMessage(websocket.CloseMessage, nil)
+				return
+			}
+			if err := p.ws.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		case <-ticker.C:
+			_ = p.ws.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := p.ws.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (h *Hub) readPump(p *peerConn) {
+	defer func() {
+		h.onPeerDisconnected(p)
+		p.close()
+	}()
+
+	p.ws.SetReadLimit(512 * 1024)
+	_ = p.ws.SetReadDeadline(time.Now().Add(pongWait))
+	p.ws.SetPongHandler(func(string) error {
+		return p.ws.SetReadDeadline(time.Now().Add(pongWait))
+	})
+
+	for {
+		_, data, err := p.ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		var env protocol.Envelope
+		if err := json.Unmarshal(data, &env); err != nil {
+			p.sendJSON("error", "", protocol.ErrorPayload{Code: "bad_json", Message: "Invalid JSON envelope"})
+			continue
+		}
+		h.dispatch(p, env)
+	}
+}
+
+func (h *Hub) dispatch(p *peerConn, env protocol.Envelope) {
+	switch env.Type {
+	case "ping":
+		var req protocol.PingPayload
+		_ = json.Unmarshal(env.Payload, &req)
+		req.ServerTsMs = time.Now().UnixMilli()
+		p.sendJSON("pong", env.RequestID, req)
+	case "room.create":
+		h.handleRoomCreate(p, env.RequestID, env.Payload)
+	case "room.join":
+		h.handleRoomJoin(p, env.RequestID, env.Payload)
+	case "room.leave":
+		h.leaveCurrentRoom(p)
+		p.sendJSON("room.left", env.RequestID, map[string]any{"ok": true})
+	case "stream.publish.start":
+		h.handlePublishStart(p, env.RequestID, env.Payload)
+	case "stream.publish.stop":
+		h.handlePublishStop(p, env.RequestID, env.Payload)
+	case "stream.subscribe":
+		h.handleStreamSubscribe(p, env.RequestID, env.Payload)
+	case "stream.unsubscribe":
+		h.handleStreamUnsubscribe(p, env.RequestID, env.Payload)
+	case "stream.keyframe":
+		h.handleKeyframe(p, env.Payload)
+	case "webrtc.offer":
+		h.handleWebRTCOffer(p, env.RequestID, env.Payload)
+	case "webrtc.answer":
+		h.handleWebRTCAnswer(p, env.RequestID, env.Payload)
+	case "webrtc.ice":
+		h.handleWebRTCICE(p, env.Payload)
+	default:
+		p.sendJSON("error", env.RequestID, protocol.ErrorPayload{
+			Code:    "unknown_type",
+			Message: fmt.Sprintf("Unsupported message type: %s", env.Type),
+		})
+	}
+}
+
+func (h *Hub) handleRoomCreate(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.RoomCreateRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "bad_payload", Message: "Invalid room.create payload"})
+		return
+	}
+	h.leaveCurrentRoom(p)
+
+	if strings.TrimSpace(req.RoomName) == "" {
+		req.RoomName = "星穹观测站"
+	}
+	if strings.TrimSpace(req.DisplayName) == "" {
+		req.DisplayName = "星航员"
+	}
+	if req.Platform == "" {
+		req.Platform = "windows"
+	}
+
+	h.mu.Lock()
+	code := h.generateUniqueCodeLocked()
+	r := &room{
+		id:         "rm_" + randomHex(6),
+		code:       code,
+		name:       strings.TrimSpace(req.RoomName),
+		password:   req.Password,
+		hostPeerID: p.id,
+		members:    map[string]*peerConn{p.id: p},
+		joinedAt:   map[string]int64{p.id: time.Now().UnixMilli()},
+		streams:    make(map[string]*activeStream),
+	}
+	p.displayName = strings.TrimSpace(req.DisplayName)
+	p.platform = req.Platform
+	p.roomCode = code
+	h.rooms[code] = r
+	snap := r.snapshot()
+	h.mu.Unlock()
+
+	log.Printf("[hub] room created: code=%s name=%q host=%s (%s)", code, r.name, p.displayName, p.platform)
+	p.sendJSON("room.state", reqID, snap)
+}
+
+func (h *Hub) handleRoomJoin(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.RoomJoinRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "bad_payload", Message: "Invalid room.join payload"})
+		return
+	}
+	code := strings.ToUpper(strings.TrimSpace(req.RoomCode))
+	h.leaveCurrentRoom(p)
+
+	h.mu.Lock()
+	r, ok := h.rooms[code]
+	if !ok {
+		h.mu.Unlock()
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "room_not_found", Message: "未找到对应星域邀请码"})
+		return
+	}
+	if r.password != "" && r.password != req.Password {
+		h.mu.Unlock()
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "wrong_password", Message: "星域访问密钥错误"})
+		return
+	}
+	if strings.TrimSpace(req.DisplayName) == "" {
+		req.DisplayName = "星际访客"
+	}
+	if req.Platform == "" {
+		req.Platform = "android"
+	}
+
+	p.displayName = strings.TrimSpace(req.DisplayName)
+	p.platform = req.Platform
+	p.roomCode = code
+	r.members[p.id] = p
+	r.joinedAt[p.id] = time.Now().UnixMilli()
+	snap := r.snapshot()
+	others := make([]*peerConn, 0, len(r.members)-1)
+	for id, m := range r.members {
+		if id != p.id {
+			others = append(others, m)
+		}
+	}
+	h.mu.Unlock()
+
+	p.sendJSON("room.state", reqID, snap)
+	for _, m := range others {
+		m.sendJSON("room.state", "", snap)
+	}
+	log.Printf("[hub] peer %s (%s/%s) joined room %s", p.id, p.displayName, p.platform, code)
+}
+
+func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.PublishStartRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "bad_payload", Message: "Invalid publish payload"})
+		return
+	}
+
+	mode := req.Mode
+	if mode == "" {
+		mode = "webrtc"
+	}
+	if mode == "native_ingest" && h.ingest == nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "ingest_unavailable", Message: "当前服务器未开启本地原生硬件直推通道"})
+		return
+	}
+
+	h.mu.Lock()
+	r, ok := h.rooms[p.roomCode]
+	if !ok {
+		h.mu.Unlock()
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "not_in_room", Message: "请先进入星域房间再发起屏幕共享"})
+		return
+	}
+
+	// Stop any previous stream published by the same peer to keep 1 active share per device cleanly.
+	var staleStreams []*activeStream
+	for sid, st := range r.streams {
+		if st.info.PublisherID == p.id {
+			staleStreams = append(staleStreams, st)
+			delete(r.streams, sid)
+		}
+	}
+	h.mu.Unlock()
+
+	for _, st := range staleStreams {
+		h.cleanupStream(st)
+	}
+
+	streamID := "st_" + randomHex(6)
+	if req.Width <= 0 {
+		req.Width = 1920
+	}
+	if req.Height <= 0 {
+		req.Height = 1080
+	}
+	if req.FPS <= 0 {
+		req.FPS = 60
+	}
+	if req.MaxBitrateKbps <= 0 {
+		req.MaxBitrateKbps = 10000
+	}
+	if req.Codec == "" {
+		req.Codec = "H264"
+	}
+	if req.SourceType == "" {
+		req.SourceType = "screen"
+	}
+	if strings.TrimSpace(req.Title) == "" {
+		req.Title = fmt.Sprintf("%s 的屏幕", p.displayName)
+	}
+
+	var ingestSess *ingest.Session
+	var ingestToken string
+	var ingestAddr string
+
+	sfuStream, err := h.sfu.CreateStream(
+		streamID,
+		mode,
+		req.Codec,
+		func() {
+			if ingestSess != nil {
+				ingestSess.RequestKeyframe()
+			}
+			p.sendJSON("stream.request_keyframe", "", protocol.StreamKeyframeRequest{StreamID: streamID})
+		},
+		func(count int) {
+			h.updateViewerCount(p.roomCode, streamID, count)
+		},
+	)
+	if err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "sfu_error", Message: err.Error()})
+		return
+	}
+
+	if mode == "native_ingest" {
+		ingestToken = randomHex(16)
+		ingestAddr = h.ingest.Addr()
+		ingestSess = &ingest.Session{
+			StreamID: streamID,
+			Token:    ingestToken,
+			OnFrame: func(frame ingest.EncodedFrame) {
+				sfuStream.WriteNativeFrame(frame)
+			},
+			OnClose: func() {
+				log.Printf("[hub] native ingest disconnected for stream %s", streamID)
+			},
+		}
+		h.ingest.Register(ingestSess)
+	}
+
+	info := protocol.StreamInfo{
+		StreamID:       streamID,
+		PublisherID:    p.id,
+		PublisherName:  p.displayName,
+		PublisherPlat:  p.platform,
+		Title:          req.Title,
+		SourceType:     req.SourceType,
+		Width:          req.Width,
+		Height:         req.Height,
+		FPS:            req.FPS,
+		MaxBitrateKbps: req.MaxBitrateKbps,
+		Codec:          strings.ToUpper(req.Codec),
+		EncoderName:    req.EncoderName,
+		Mode:           mode,
+		ViewerCount:    0,
+	}
+
+	h.mu.Lock()
+	r, ok = h.rooms[p.roomCode]
+	if !ok {
+		h.mu.Unlock()
+		h.sfu.RemoveStream(streamID)
+		if ingestToken != "" && h.ingest != nil {
+			h.ingest.Unregister(ingestToken)
+		}
+		return
+	}
+	r.streams[streamID] = &activeStream{
+		info:        info,
+		ingestToken: ingestToken,
+		ingestSess:  ingestSess,
+	}
+	snap := r.snapshot()
+	members := snapshotPeers(r)
+	h.mu.Unlock()
+
+	p.sendJSON("stream.publish.ready", reqID, protocol.PublishReadyPayload{
+		Stream:      info,
+		IngestAddr:  ingestAddr,
+		IngestToken: ingestToken,
+	})
+	for _, m := range members {
+		m.sendJSON("room.state", "", snap)
+	}
+	log.Printf("[hub] stream started: id=%s mode=%s %dx%d@%dfps by %s",
+		streamID, mode, info.Width, info.Height, info.FPS, p.displayName)
+}
+
+func (h *Hub) handlePublishStop(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.PublishStopRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return
+	}
+
+	h.mu.Lock()
+	r, ok := h.rooms[p.roomCode]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	st, exists := r.streams[req.StreamID]
+	if !exists || (st.info.PublisherID != p.id && r.hostPeerID != p.id) {
+		h.mu.Unlock()
+		return
+	}
+	delete(r.streams, req.StreamID)
+	snap := r.snapshot()
+	members := snapshotPeers(r)
+	h.mu.Unlock()
+
+	h.cleanupStream(st)
+	p.sendJSON("stream.publish.stopped", reqID, map[string]any{"streamId": req.StreamID})
+	for _, m := range members {
+		m.sendJSON("room.state", "", snap)
+	}
+}
+
+func (h *Hub) handleStreamSubscribe(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.StreamSubscribeRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "bad_payload", Message: "Invalid subscribe payload"})
+		return
+	}
+
+	offerSDP, err := h.sfu.CreateSubscriberOffer(req.StreamID, p.id, func(cand protocol.ICECandidateInit) {
+		p.sendJSON("webrtc.ice", "", protocol.WebRTCICEPayload{
+			Role:      "subscribe",
+			StreamID:  req.StreamID,
+			Candidate: cand,
+		})
+	})
+	if err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "subscribe_failed", Message: err.Error()})
+		return
+	}
+
+	p.sendJSON("webrtc.offer", reqID, protocol.WebRTCSDPPayload{
+		Role:     "subscribe",
+		StreamID: req.StreamID,
+		Type:     "offer",
+		SDP:      offerSDP,
+	})
+}
+
+func (h *Hub) handleStreamUnsubscribe(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.StreamSubscribeRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return
+	}
+	if st, ok := h.sfu.GetStream(req.StreamID); ok {
+		st.RemoveSubscriber(p.id)
+	}
+	p.sendJSON("stream.unsubscribed", reqID, map[string]any{"streamId": req.StreamID})
+}
+
+func (h *Hub) handleKeyframe(_ *peerConn, raw json.RawMessage) {
+	var req protocol.StreamKeyframeRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return
+	}
+	if st, ok := h.sfu.GetStream(req.StreamID); ok {
+		st.RequestKeyframe()
+	}
+}
+
+func (h *Hub) handleWebRTCOffer(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.WebRTCSDPPayload
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return
+	}
+	if req.Role != "publish" {
+		return
+	}
+
+	answerSDP, err := h.sfu.HandlePublisherOffer(req.StreamID, req.SDP, func(cand protocol.ICECandidateInit) {
+		p.sendJSON("webrtc.ice", "", protocol.WebRTCICEPayload{
+			Role:      "publish",
+			StreamID:  req.StreamID,
+			Candidate: cand,
+		})
+	})
+	if err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "publish_offer_failed", Message: err.Error()})
+		return
+	}
+
+	p.sendJSON("webrtc.answer", reqID, protocol.WebRTCSDPPayload{
+		Role:     "publish",
+		StreamID: req.StreamID,
+		Type:     "answer",
+		SDP:      answerSDP,
+	})
+}
+
+func (h *Hub) handleWebRTCAnswer(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.WebRTCSDPPayload
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return
+	}
+	if req.Role != "subscribe" {
+		return
+	}
+	if err := h.sfu.HandleSubscriberAnswer(req.StreamID, p.id, req.SDP); err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "subscribe_answer_failed", Message: err.Error()})
+	}
+}
+
+func (h *Hub) handleWebRTCICE(p *peerConn, raw json.RawMessage) {
+	var req protocol.WebRTCICEPayload
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return
+	}
+	if req.Role == "publish" {
+		_ = h.sfu.AddPublisherICE(req.StreamID, req.Candidate)
+	} else if req.Role == "subscribe" {
+		_ = h.sfu.AddSubscriberICE(req.StreamID, p.id, req.Candidate)
+	}
+}
+
+func (h *Hub) updateViewerCount(roomCode, streamID string, count int) {
+	h.mu.Lock()
+	r, ok := h.rooms[roomCode]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	st, exists := r.streams[streamID]
+	if !exists {
+		h.mu.Unlock()
+		return
+	}
+	st.info.ViewerCount = count
+	snap := r.snapshot()
+	members := snapshotPeers(r)
+	h.mu.Unlock()
+
+	for _, m := range members {
+		m.sendJSON("room.state", "", snap)
+	}
+}
+
+func (h *Hub) leaveCurrentRoom(p *peerConn) {
+	h.mu.Lock()
+	code := p.roomCode
+	if code == "" {
+		h.mu.Unlock()
+		return
+	}
+	p.roomCode = ""
+	r, ok := h.rooms[code]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+
+	delete(r.members, p.id)
+	delete(r.joinedAt, p.id)
+
+	// Collect streams published by this peer and also list all room streams to unsubscribe peer from.
+	var removedStreams []*activeStream
+	var remainingStreamIDs []string
+	for sid, st := range r.streams {
+		if st.info.PublisherID == p.id {
+			removedStreams = append(removedStreams, st)
+			delete(r.streams, sid)
+		} else {
+			remainingStreamIDs = append(remainingStreamIDs, sid)
+		}
+	}
+
+	// Migrate host if room still has members, else destroy room.
+	var snap protocol.RoomSnapshot
+	var members []*peerConn
+	if len(r.members) == 0 {
+		delete(h.rooms, code)
+	} else {
+		if r.hostPeerID == p.id {
+			for nextID := range r.members {
+				r.hostPeerID = nextID
+				break
+			}
+		}
+		snap = r.snapshot()
+		members = snapshotPeers(r)
+	}
+	h.mu.Unlock()
+
+	for _, st := range removedStreams {
+		h.cleanupStream(st)
+	}
+	for _, sid := range remainingStreamIDs {
+		if sfuStream, exists := h.sfu.GetStream(sid); exists {
+			sfuStream.RemoveSubscriber(p.id)
+		}
+	}
+	for _, m := range members {
+		m.sendJSON("room.state", "", snap)
+	}
+}
+
+func (h *Hub) onPeerDisconnected(p *peerConn) {
+	h.leaveCurrentRoom(p)
+	h.mu.Lock()
+	delete(h.peers, p.id)
+	h.mu.Unlock()
+}
+
+func (h *Hub) cleanupStream(st *activeStream) {
+	h.sfu.RemoveStream(st.info.StreamID)
+	if st.ingestToken != "" && h.ingest != nil {
+		h.ingest.Unregister(st.ingestToken)
+	}
+}
+
+func (h *Hub) generateUniqueCodeLocked() string {
+	for {
+		b := make([]byte, 6)
+		_, _ = rand.Read(b)
+		var sb strings.Builder
+		for _, v := range b {
+			sb.WriteByte(codeChars[int(v)%len(codeChars)])
+		}
+		code := sb.String()
+		if _, exists := h.rooms[code]; !exists {
+			return code
+		}
+	}
+}
+
+func snapshotPeers(r *room) []*peerConn {
+	out := make([]*peerConn, 0, len(r.members))
+	for _, m := range r.members {
+		out = append(out, m)
+	}
+	return out
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}

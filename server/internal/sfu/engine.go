@@ -1,0 +1,610 @@
+package sfu
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
+	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
+
+	"astracast-core/internal/ingest"
+	"astracast-core/internal/protocol"
+)
+
+const (
+	minPLIInterval   = 350 * time.Millisecond
+	waitTrackTimeout = 8 * time.Second
+)
+
+// Config configures the Pion WebRTC SFU API.
+type Config struct {
+	PublicIP   string
+	UDPMinPort uint16
+	UDPMaxPort uint16
+	IceServers []protocol.IceServerConfig
+}
+
+// Engine manages WebRTC PeerConnections and zero-transcode stream fan-out.
+type Engine struct {
+	cfg     Config
+	api     *webrtc.API
+	iceCfgs []webrtc.ICEServer
+
+	mu      sync.RWMutex
+	streams map[string]*Stream
+}
+
+// NewEngine creates a tuned Pion WebRTC v4 SFU engine optimized for 1080p60 screen sharing.
+func NewEngine(cfg Config) (*Engine, error) {
+	m := &webrtc.MediaEngine{}
+
+	// Register standard WebRTC codecs (H.264 Baseline/Constrained/Main/High with level-asymmetry-allowed=1,
+	// VP8, VP9, AV1, Opus + proper RTX/NACK/PLI/TWCC pairings) for universal Windows/Android/iOS compatibility.
+	if err := m.RegisterDefaultCodecs(); err != nil {
+		return nil, fmt.Errorf("register default codecs: %w", err)
+	}
+
+	ir := &interceptor.Registry{}
+	if err := webrtc.RegisterDefaultInterceptors(m, ir); err != nil {
+		return nil, fmt.Errorf("register interceptors: %w", err)
+	}
+
+	se := webrtc.SettingEngine{}
+	se.SetIncludeLoopbackCandidate(true)
+	if cfg.PublicIP != "" {
+		se.SetNAT1To1IPs([]string{cfg.PublicIP}, webrtc.ICECandidateTypeHost)
+	}
+	if cfg.UDPMinPort > 0 && cfg.UDPMaxPort >= cfg.UDPMinPort {
+		if err := se.SetEphemeralUDPPortRange(cfg.UDPMinPort, cfg.UDPMaxPort); err != nil {
+			return nil, fmt.Errorf("set udp port range: %w", err)
+		}
+	}
+	// Favor fast connection teardown and responsive ICE on LAN/Wi-Fi transitions.
+	se.SetICETimeouts(6*time.Second, 15*time.Second, 2*time.Second)
+
+	api := webrtc.NewAPI(
+		webrtc.WithMediaEngine(m),
+		webrtc.WithInterceptorRegistry(ir),
+		webrtc.WithSettingEngine(se),
+	)
+
+	var iceServers []webrtc.ICEServer
+	for _, ic := range cfg.IceServers {
+		iceServers = append(iceServers, webrtc.ICEServer{
+			URLs:           ic.URLs,
+			Username:       ic.Username,
+			Credential:     ic.Credential,
+			CredentialType: webrtc.ICECredentialTypePassword,
+		})
+	}
+
+	return &Engine{
+		cfg:     cfg,
+		api:     api,
+		iceCfgs: iceServers,
+		streams: make(map[string]*Stream),
+	}, nil
+}
+
+// Stream holds a single published screen share and fans out packets to any number of subscribers.
+type Stream struct {
+	ID            string
+	Mode          string // "webrtc" | "native_ingest"
+	Codec         string
+	OnRequestIDR  func() // optional hook notified when a keyframe is requested
+	OnViewerCount func(count int)
+
+	mu            sync.RWMutex
+	closed        bool
+	pubPC         *webrtc.PeerConnection
+	pubSSRC       webrtc.SSRC
+	rtpTrack      *webrtc.TrackLocalStaticRTP
+	sampleTrack   *webrtc.TrackLocalStaticSample
+	trackReadyCh  chan struct{}
+	trackReadySet bool
+	subscribers   map[string]*subscriberSession // peerID -> session
+	lastPLI       time.Time
+	cachedConfig  []byte // cached Annex-B SPS/PPS for native_ingest
+}
+
+type subscriberSession struct {
+	peerID string
+	pc     *webrtc.PeerConnection
+}
+
+// CreateStream initializes a published stream slot in the SFU.
+func (e *Engine) CreateStream(streamID, mode, codec string, onRequestIDR func(), onViewerCount func(int)) (*Stream, error) {
+	if codec == "" {
+		codec = "H264"
+	}
+	s := &Stream{
+		ID:            streamID,
+		Mode:          mode,
+		Codec:         strings.ToUpper(codec),
+		OnRequestIDR:  onRequestIDR,
+		OnViewerCount: onViewerCount,
+		trackReadyCh:  make(chan struct{}),
+		subscribers:   make(map[string]*subscriberSession),
+	}
+
+	if mode == "native_ingest" {
+		track, err := webrtc.NewTrackLocalStaticSample(
+			webrtc.RTPCodecCapability{
+				MimeType:  webrtc.MimeTypeH264,
+				ClockRate: 90000,
+			},
+			"video-"+streamID,
+			"astracast-"+streamID,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("create sample track: %w", err)
+		}
+		s.sampleTrack = track
+		s.markTrackReadyLocked()
+	}
+
+	e.mu.Lock()
+	e.streams[streamID] = s
+	e.mu.Unlock()
+	return s, nil
+}
+
+// GetStream retrieves an active stream by ID.
+func (e *Engine) GetStream(streamID string) (*Stream, bool) {
+	e.mu.RLock()
+	s, ok := e.streams[streamID]
+	e.mu.RUnlock()
+	return s, ok
+}
+
+// RemoveStream tears down a stream and disconnects its publisher and all subscribers.
+func (e *Engine) RemoveStream(streamID string) {
+	e.mu.Lock()
+	s, ok := e.streams[streamID]
+	if ok {
+		delete(e.streams, streamID)
+	}
+	e.mu.Unlock()
+	if ok {
+		s.Close()
+	}
+}
+
+func (s *Stream) markTrackReadyLocked() {
+	if !s.trackReadySet {
+		s.trackReadySet = true
+		close(s.trackReadyCh)
+	}
+}
+
+func (s *Stream) localTrack() webrtc.TrackLocal {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.sampleTrack != nil {
+		return s.sampleTrack
+	}
+	return s.rtpTrack
+}
+
+// ViewerCount returns the number of active subscribers watching this stream.
+func (s *Stream) ViewerCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.subscribers)
+}
+
+// WriteNativeFrame pushes an Annex-B H.264 encoded frame from Windows native hardware encoder directly to all subscribers.
+func (s *Stream) WriteNativeFrame(frame ingest.EncodedFrame) {
+	s.mu.Lock()
+	if s.closed || s.sampleTrack == nil {
+		s.mu.Unlock()
+		return
+	}
+	if frame.IsConfig {
+		s.cachedConfig = append(s.cachedConfig[:0], frame.Data...)
+	}
+	data := frame.Data
+	if frame.IsKeyframe && len(s.cachedConfig) > 0 && !containsH264SPS(data) {
+		merged := make([]byte, 0, len(s.cachedConfig)+len(data))
+		merged = append(merged, s.cachedConfig...)
+		merged = append(merged, data...)
+		data = merged
+	}
+	track := s.sampleTrack
+	s.mu.Unlock()
+
+	if err := track.WriteSample(media.Sample{
+		Data:     data,
+		Duration: frame.Duration,
+	}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		log.Printf("[sfu] stream %s write sample error: %v", s.ID, err)
+	}
+}
+
+// HandlePublisherOffer establishes the WebRTC ingestion PeerConnection for a WebRTC publisher (Android / iOS / Windows).
+func (e *Engine) HandlePublisherOffer(
+	streamID string,
+	sdpOffer string,
+	onICECandidate func(protocol.ICECandidateInit),
+) (string, error) {
+	s, ok := e.GetStream(streamID)
+	if !ok {
+		return "", fmt.Errorf("stream %s not found", streamID)
+	}
+
+	pc, err := e.api.NewPeerConnection(webrtc.Configuration{
+		ICEServers: e.iceCfgs,
+	})
+	if err != nil {
+		return "", fmt.Errorf("publisher pc: %w", err)
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = pc.Close()
+		return "", errors.New("stream already closed")
+	}
+	if s.pubPC != nil {
+		_ = s.pubPC.Close()
+	}
+	s.pubPC = pc
+	s.mu.Unlock()
+
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c == nil || onICECandidate == nil {
+			return
+		}
+		ci := c.ToJSON()
+		onICECandidate(protocol.ICECandidateInit{
+			Candidate:        ci.Candidate,
+			SDPMid:           ci.SDPMid,
+			SDPMLineIndex:    ci.SDPMLineIndex,
+			UsernameFragment: ci.UsernameFragment,
+		})
+	})
+
+	pc.OnTrack(func(remote *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
+		if remote.Kind() != webrtc.RTPCodecTypeVideo {
+			return
+		}
+		codecCap := remote.Codec().RTPCodecCapability
+		log.Printf("[sfu] stream %s publisher track active: mime=%s fmtp=%s ssrc=%d",
+			s.ID, codecCap.MimeType, codecCap.SDPFmtpLine, remote.SSRC())
+
+		localTrack, err := webrtc.NewTrackLocalStaticRTP(
+			codecCap,
+			"video-"+s.ID,
+			"astracast-"+s.ID,
+		)
+		if err != nil {
+			log.Printf("[sfu] create rtp local track failed: %v", err)
+			return
+		}
+
+		s.mu.Lock()
+		s.rtpTrack = localTrack
+		s.pubSSRC = remote.SSRC()
+		s.markTrackReadyLocked()
+		s.mu.Unlock()
+
+		// Zero-transcode tight forwarding loop: directly relays RTP packets to all bound subscribers.
+		rtpBuf := make([]byte, 1500)
+		for {
+			n, _, readErr := remote.Read(rtpBuf)
+			if readErr != nil {
+				if !errors.Is(readErr, io.EOF) {
+					log.Printf("[sfu] stream %s publisher read ended: %v", s.ID, readErr)
+				}
+				return
+			}
+			if _, writeErr := localTrack.Write(rtpBuf[:n]); writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
+				log.Printf("[sfu] stream %s write rtp error: %v", s.ID, writeErr)
+			}
+		}
+	})
+
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{
+		Type: webrtc.SDPTypeOffer,
+		SDP:  sdpOffer,
+	}); err != nil {
+		return "", fmt.Errorf("publisher set remote desc: %w", err)
+	}
+
+	answer, err := pc.CreateAnswer(nil)
+	if err != nil {
+		return "", fmt.Errorf("publisher create answer: %w", err)
+	}
+	if err := pc.SetLocalDescription(answer); err != nil {
+		return "", fmt.Errorf("publisher set local desc: %w", err)
+	}
+
+	// Briefly gather host ICE candidates into SDP to eliminate early trickle ICE races.
+	select {
+	case <-webrtc.GatheringCompletePromise(pc):
+	case <-time.After(300 * time.Millisecond):
+	}
+	if ld := pc.LocalDescription(); ld != nil {
+		return ld.SDP, nil
+	}
+	return answer.SDP, nil
+}
+
+// AddPublisherICE adds a trickle ICE candidate from the publisher.
+func (e *Engine) AddPublisherICE(streamID string, cand protocol.ICECandidateInit) error {
+	s, ok := e.GetStream(streamID)
+	if !ok {
+		return fmt.Errorf("stream %s not found", streamID)
+	}
+	s.mu.RLock()
+	pc := s.pubPC
+	s.mu.RUnlock()
+	if pc == nil {
+		return errors.New("publisher pc not ready")
+	}
+	return pc.AddICECandidate(webrtc.ICECandidateInit{
+		Candidate:        cand.Candidate,
+		SDPMid:           cand.SDPMid,
+		SDPMLineIndex:    cand.SDPMLineIndex,
+		UsernameFragment: cand.UsernameFragment,
+	})
+}
+
+// CreateSubscriberOffer creates an outbound WebRTC PeerConnection for a viewer and returns an SDP Offer.
+func (e *Engine) CreateSubscriberOffer(
+	streamID string,
+	viewerPeerID string,
+	onICECandidate func(protocol.ICECandidateInit),
+) (string, error) {
+	s, ok := e.GetStream(streamID)
+	if !ok {
+		return "", fmt.Errorf("stream %s not found", streamID)
+	}
+
+	// Wait briefly if publisher just started negotiating its inbound track.
+	select {
+	case <-s.trackReadyCh:
+	case <-time.After(waitTrackTimeout):
+		return "", errors.New("timed out waiting for publisher video track")
+	}
+
+	track := s.localTrack()
+	if track == nil {
+		return "", errors.New("stream has no active video track")
+	}
+
+	pc, err := e.api.NewPeerConnection(webrtc.Configuration{
+		ICEServers: e.iceCfgs,
+	})
+	if err != nil {
+		return "", fmt.Errorf("subscriber pc: %w", err)
+	}
+
+	rtpSender, err := pc.AddTrack(track)
+	if err != nil {
+		_ = pc.Close()
+		return "", fmt.Errorf("subscriber add track: %w", err)
+	}
+
+	// Read incoming RTCP packets from viewer (PLI/FIR/NACK) and forward throttled keyframe requests to publisher.
+	go func() {
+		rtcpBuf := make([]byte, 1500)
+		for {
+			n, _, readErr := rtpSender.Read(rtcpBuf)
+			if readErr != nil {
+				return
+			}
+			pkts, parseErr := rtcp.Unmarshal(rtcpBuf[:n])
+			if parseErr != nil {
+				continue
+			}
+			for _, p := range pkts {
+				switch p.(type) {
+				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+					s.RequestKeyframe()
+				}
+			}
+		}
+	}()
+
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c == nil || onICECandidate == nil {
+			return
+		}
+		ci := c.ToJSON()
+		onICECandidate(protocol.ICECandidateInit{
+			Candidate:        ci.Candidate,
+			SDPMid:           ci.SDPMid,
+			SDPMLineIndex:    ci.SDPMLineIndex,
+			UsernameFragment: ci.UsernameFragment,
+		})
+	})
+
+	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateConnected {
+			// Immediately trigger an IDR keyframe so the viewer gets sub-500ms first frame!
+			s.RequestKeyframe()
+		} else if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
+			s.RemoveSubscriber(viewerPeerID)
+		}
+	})
+
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		_ = pc.Close()
+		return "", fmt.Errorf("subscriber create offer: %w", err)
+	}
+	if err := pc.SetLocalDescription(offer); err != nil {
+		_ = pc.Close()
+		return "", fmt.Errorf("subscriber set local desc: %w", err)
+	}
+
+	// Embed initial host/LAN ICE candidates directly in the Offer SDP so viewers connect in 1 RTT.
+	select {
+	case <-webrtc.GatheringCompletePromise(pc):
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = pc.Close()
+		return "", errors.New("stream closed")
+	}
+	if prev, exists := s.subscribers[viewerPeerID]; exists {
+		_ = prev.pc.Close()
+	}
+	s.subscribers[viewerPeerID] = &subscriberSession{
+		peerID: viewerPeerID,
+		pc:     pc,
+	}
+	count := len(s.subscribers)
+	s.mu.Unlock()
+
+	if s.OnViewerCount != nil {
+		s.OnViewerCount(count)
+	}
+	if ld := pc.LocalDescription(); ld != nil {
+		return ld.SDP, nil
+	}
+	return offer.SDP, nil
+}
+
+// HandleSubscriberAnswer completes SDP negotiation for a viewer.
+func (e *Engine) HandleSubscriberAnswer(streamID, viewerPeerID, sdpAnswer string) error {
+	s, ok := e.GetStream(streamID)
+	if !ok {
+		return fmt.Errorf("stream %s not found", streamID)
+	}
+	s.mu.RLock()
+	sub, exists := s.subscribers[viewerPeerID]
+	s.mu.RUnlock()
+	if !exists {
+		return fmt.Errorf("subscriber %s not found on stream %s", viewerPeerID, streamID)
+	}
+	if err := sub.pc.SetRemoteDescription(webrtc.SessionDescription{
+		Type: webrtc.SDPTypeAnswer,
+		SDP:  sdpAnswer,
+	}); err != nil {
+		return fmt.Errorf("subscriber set remote answer: %w", err)
+	}
+	// Proactively request IDR once answer is applied.
+	s.RequestKeyframe()
+	return nil
+}
+
+// AddSubscriberICE adds a trickle ICE candidate from a viewer.
+func (e *Engine) AddSubscriberICE(streamID, viewerPeerID string, cand protocol.ICECandidateInit) error {
+	s, ok := e.GetStream(streamID)
+	if !ok {
+		return fmt.Errorf("stream %s not found", streamID)
+	}
+	s.mu.RLock()
+	sub, exists := s.subscribers[viewerPeerID]
+	s.mu.RUnlock()
+	if !exists {
+		return fmt.Errorf("subscriber %s not found", viewerPeerID)
+	}
+	return sub.pc.AddICECandidate(webrtc.ICECandidateInit{
+		Candidate:        cand.Candidate,
+		SDPMid:           cand.SDPMid,
+		SDPMLineIndex:    cand.SDPMLineIndex,
+		UsernameFragment: cand.UsernameFragment,
+	})
+}
+
+// RemoveSubscriber removes a viewer from a stream and closes its PeerConnection.
+func (s *Stream) RemoveSubscriber(viewerPeerID string) {
+	s.mu.Lock()
+	sub, exists := s.subscribers[viewerPeerID]
+	if exists {
+		delete(s.subscribers, viewerPeerID)
+	}
+	count := len(s.subscribers)
+	s.mu.Unlock()
+
+	if exists {
+		_ = sub.pc.Close()
+		if s.OnViewerCount != nil {
+			s.OnViewerCount(count)
+		}
+	}
+}
+
+// RequestKeyframe throttles PLI/IDR requests to prevent encoder stalls when multiple viewers join simultaneously.
+func (s *Stream) RequestKeyframe() {
+	s.mu.Lock()
+	if s.closed || time.Since(s.lastPLI) < minPLIInterval {
+		s.mu.Unlock()
+		return
+	}
+	s.lastPLI = time.Now()
+	pubPC := s.pubPC
+	ssrc := s.pubSSRC
+	onIDR := s.OnRequestIDR
+	s.mu.Unlock()
+
+	if pubPC != nil && ssrc != 0 {
+		_ = pubPC.WriteRTCP([]rtcp.Packet{
+			&rtcp.PictureLossIndication{MediaSSRC: uint32(ssrc)},
+		})
+	}
+	if onIDR != nil {
+		onIDR()
+	}
+}
+
+// Close closes the publisher and all subscriber PeerConnections.
+func (s *Stream) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.markTrackReadyLocked()
+	pubPC := s.pubPC
+	s.pubPC = nil
+	subs := make([]*subscriberSession, 0, len(s.subscribers))
+	for k, v := range s.subscribers {
+		subs = append(subs, v)
+		delete(s.subscribers, k)
+	}
+	s.mu.Unlock()
+
+	if pubPC != nil {
+		_ = pubPC.Close()
+	}
+	for _, sub := range subs {
+		_ = sub.pc.Close()
+	}
+}
+
+// containsH264SPS scans Annex-B start codes to detect whether an SPS NAL unit (type 7) is already present.
+func containsH264SPS(data []byte) bool {
+	startCode3 := []byte{0x00, 0x00, 0x01}
+	idx := 0
+	for idx < len(data) {
+		pos := bytes.Index(data[idx:], startCode3)
+		if pos < 0 {
+			break
+		}
+		nalIdx := idx + pos + 3
+		if nalIdx < len(data) {
+			nalType := data[nalIdx] & 0x1F
+			if nalType == 7 {
+				return true
+			}
+		}
+		idx = nalIdx
+	}
+	return false
+}

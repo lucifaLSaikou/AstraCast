@@ -1,0 +1,47 @@
+# Workspace-local portable toolchains & caches
+.tools/
+
+# Build outputs
+dist/
+build/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.apk
+*.aab
+*.ipa
+
+# Go
+server/bin/
+*.test
+*.out
+
+# CMake / C++
+native/windows_capture/build/
+native/windows_capture/out/
+
+# Flutter / Dart
+app/.dart_tool/
+app/.flutter-plugins
+app/.flutter-plugins-dependencies
+app/.packages
+app/build/
+app/windows/flutter/ephemeral/
+app/linux/flutter/ephemeral/
+app/macos/Flutter/ephemeral/
+app/ios/Flutter/ephemeral/
+app/ios/Pods/
+app/android/.gradle/
+app/android/local.properties
+app/android/app/debug/
+app/android/app/profile/
+app/android/app/release/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.iml
