@@ -6,22 +6,18 @@ import 'package:flutter/services.dart';
 class MobileCaptureChannel {
   static const MethodChannel _channel = MethodChannel('com.astracast/capture');
 
-  /// On Android 14/15, starting a foreground service of type `mediaProjection`
-  /// MUST occur before requesting MediaProjection / WebRTC screen capture.
+  /// On Android 14/15, this MUST be called AFTER Helper.requestCapturePermission()
+  /// succeeds (so `android:project_media` is granted) and BEFORE getDisplayMedia().
   static Future<bool> prepareMobileScreenCapture({
     required String title,
     required String description,
   }) async {
     if (!Platform.isAndroid && !Platform.isIOS) return true;
-    try {
-      final ok = await _channel.invokeMethod<bool>('prepareScreenCapture', {
-        'title': title,
-        'description': description,
-      });
-      return ok ?? true;
-    } catch (_) {
-      return true;
-    }
+    final ok = await _channel.invokeMethod<bool>('prepareScreenCapture', {
+      'title': title,
+      'description': description,
+    });
+    return ok ?? false;
   }
 
   /// Triggers the native iOS RPSystemBroadcastPickerView modal so the user can

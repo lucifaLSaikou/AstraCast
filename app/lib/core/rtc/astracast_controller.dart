@@ -66,6 +66,7 @@ class AstraCastController extends ChangeNotifier {
   MediaStream? _localMediaStream;
   StreamTelemetry publishTelemetry = const StreamTelemetry();
   List<CaptureSourceInfo> winSources = const [];
+  List<DesktopCapturerSource> webRtcDesktopSources = const [];
   int _prevPubBytes = 0;
   int _prevPubStatsTs = 0;
 
@@ -220,6 +221,20 @@ class AstraCastController extends ChangeNotifier {
     if (!Platform.isWindows) return;
     winSources = _winCapture.listSources();
     notifyListeners();
+  }
+
+  Future<List<DesktopCapturerSource>> refreshWebRtcDesktopSources() async {
+    if (!Platform.isWindows) return const [];
+    try {
+      final list = await desktopCapturer.getSources(
+        types: [SourceType.Screen, SourceType.Window],
+      );
+      webRtcDesktopSources = list;
+      notifyListeners();
+      return list;
+    } catch (_) {
+      return webRtcDesktopSources;
+    }
   }
 
   void clearError() {
@@ -378,6 +393,7 @@ class AstraCastController extends ChangeNotifier {
   Future<void> startScreenShare({
     QualityPreset? preset,
     CaptureSourceInfo? windowsSource,
+    DesktopCapturerSource? desktopSource,
     bool? forceUseNativeWindows,
   }) async {
     if (currentRoom == null) return;
@@ -395,7 +411,7 @@ class AstraCastController extends ChangeNotifier {
     if (useNativeWin) {
       await _startWindowsNativeHardwareShare(p, windowsSource);
     } else {
-      await _startWebRtcScreenShare(p);
+      await _startWebRtcScreenShare(p, desktopSource);
     }
   }
 
@@ -472,37 +488,101 @@ class AstraCastController extends ChangeNotifier {
     }
   }
 
-  Future<void> _startWebRtcScreenShare(QualityPreset preset) async {
-    statusNotice = '正在请求屏幕共享权限...';
+  Future<void> _startWebRtcScreenShare(
+    QualityPreset preset,
+    DesktopCapturerSource? chosenDesktopSource,
+  ) async {
+    statusNotice = '正在请求屏幕共享权限并初始化捕获源...';
     notifyListeners();
 
     try {
-      await MobileCaptureChannel.prepareMobileScreenCapture(
-        title: 'AstraCast 星穹映界正在共享屏幕',
-        description: '${preset.title} (${preset.width}x${preset.height} @ ${preset.fps}fps)',
-      );
+      String streamTitle = '$displayName 的屏幕';
+      String sourceType = 'screen';
+      late final Map<String, dynamic> constraints;
 
-      final constraints = <String, dynamic>{
-        'audio': false,
-        'video': Platform.isIOS
-            ? {
-                'deviceId': 'broadcast',
-                'mandatory': {
-                  'minWidth': preset.width,
-                  'minHeight': preset.height,
-                  'minFrameRate': preset.fps,
-                },
-              }
-            : {
-                'width': {'ideal': preset.width, 'max': preset.width},
-                'height': {'ideal': preset.height, 'max': preset.height},
-                'frameRate': {'ideal': preset.fps, 'max': preset.fps},
-              },
-      };
-
-      if (Platform.isIOS) {
+      if (Platform.isAndroid) {
+        // Android 14/15 (API 34/35) strict 3-step lifecycle:
+        // 1. Show system MediaProjection consent dialog first (grants android:project_media)
+        final granted = await Helper.requestCapturePermission();
+        if (!granted) {
+          throw Exception('已取消屏幕共享授权');
+        }
+        // 2. Start foreground service (mediaProjection type) and await startForeground() ready
+        statusNotice = '正在启动系统录屏保活服务...';
+        notifyListeners();
+        final fgsReady = await MobileCaptureChannel.prepareMobileScreenCapture(
+          title: 'AstraCast 星穹映界正在共享屏幕',
+          description: '${preset.title} (${preset.width}x${preset.height} @ ${preset.fps}fps)',
+        );
+        if (!fgsReady) {
+          throw Exception('系统录屏前台服务启动失败，请确认通知与录屏权限');
+        }
+        // 3. Call getDisplayMedia using the cached MediaProjection grant
+        constraints = <String, dynamic>{
+          'audio': false,
+          'video': {
+            'mandatory': {
+              'minWidth': preset.width,
+              'minHeight': preset.height,
+              'minFrameRate': preset.fps,
+            },
+          },
+        };
+      } else if (Platform.isWindows) {
+        // Windows flutter_webrtc requires desktopCapturer.getSources() to populate native
+        // sources_ BEFORE getDisplayMedia(), and reads FPS from video.mandatory.frameRate (double).
+        final sources = await refreshWebRtcDesktopSources();
+        DesktopCapturerSource? target = chosenDesktopSource;
+        if (target == null && sources.isNotEmpty) {
+          target = sources.firstWhere(
+            (s) => s.type == SourceType.Screen,
+            orElse: () => sources.first,
+          );
+        }
+        if (target == null) {
+          throw Exception('未检测到可共享的 Windows 显示器或窗口源');
+        }
+        streamTitle = target.name.trim().isNotEmpty ? target.name.trim() : streamTitle;
+        sourceType = target.type == SourceType.Window ? 'window' : 'screen';
+        constraints = <String, dynamic>{
+          'audio': false,
+          'video': {
+            'deviceId': {'exact': target.id},
+            'mandatory': {
+              'frameRate': preset.fps.toDouble(),
+            },
+          },
+        };
+      } else if (Platform.isIOS) {
+        await MobileCaptureChannel.prepareMobileScreenCapture(
+          title: 'AstraCast 星穹映界正在共享屏幕',
+          description: '${preset.title} (${preset.width}x${preset.height} @ ${preset.fps}fps)',
+        );
+        constraints = <String, dynamic>{
+          'audio': false,
+          'video': {
+            'deviceId': 'broadcast',
+            'mandatory': {
+              'minWidth': preset.width,
+              'minHeight': preset.height,
+              'minFrameRate': preset.fps,
+            },
+          },
+        };
         unawaited(MobileCaptureChannel.showIosBroadcastPicker());
+      } else {
+        constraints = <String, dynamic>{
+          'audio': false,
+          'video': {
+            'width': {'ideal': preset.width},
+            'height': {'ideal': preset.height},
+            'frameRate': {'ideal': preset.fps},
+          },
+        };
       }
+
+      statusNotice = '正在建立 1080p${preset.fps} 硬件推流链路...';
+      notifyListeners();
 
       final mediaStream = await navigator.mediaDevices.getDisplayMedia(constraints);
       final videoTracks = mediaStream.getVideoTracks();
@@ -522,8 +602,8 @@ class AstraCastController extends ChangeNotifier {
       };
 
       final resp = await _signaling.request('stream.publish.start', {
-        'title': '$displayName 的屏幕',
-        'sourceType': 'screen',
+        'title': streamTitle,
+        'sourceType': sourceType,
         'width': preset.width,
         'height': preset.height,
         'fps': preset.fps,
@@ -570,17 +650,23 @@ class AstraCastController extends ChangeNotifier {
       }
 
       final offer = await pc.createOffer({'offerToReceiveVideo': false, 'offerToReceiveAudio': false});
-      final tunedSdp = SdpOptimizer.optimizeVideoSdp(
-        offer.sdp ?? '',
-        maxBitrateKbps: preset.bitrateKbps,
-      );
-      await pc.setLocalDescription(RTCSessionDescription(tunedSdp, offer.type));
+      String finalOfferSdp = offer.sdp ?? '';
+      try {
+        final tunedSdp = SdpOptimizer.optimizeVideoSdp(
+          finalOfferSdp,
+          maxBitrateKbps: preset.bitrateKbps,
+        );
+        await pc.setLocalDescription(RTCSessionDescription(tunedSdp, offer.type));
+        finalOfferSdp = tunedSdp;
+      } catch (_) {
+        await pc.setLocalDescription(offer);
+      }
 
       _signaling.send('webrtc.offer', {
         'role': 'publish',
         'streamId': streamId,
         'type': 'offer',
-        'sdp': tunedSdp,
+        'sdp': finalOfferSdp,
       });
 
       isPublishing = true;
@@ -809,17 +895,23 @@ class AstraCastController extends ChangeNotifier {
 
     await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
     final answer = await pc.createAnswer();
-    final tunedAnswer = SdpOptimizer.optimizeVideoSdp(
-      answer.sdp ?? '',
-      maxBitrateKbps: watchingStream?.maxBitrateKbps ?? 12000,
-    );
-    await pc.setLocalDescription(RTCSessionDescription(tunedAnswer, answer.type));
+    String finalAnswerSdp = answer.sdp ?? '';
+    try {
+      final tunedAnswer = SdpOptimizer.optimizeVideoSdp(
+        finalAnswerSdp,
+        maxBitrateKbps: watchingStream?.maxBitrateKbps ?? 12000,
+      );
+      await pc.setLocalDescription(RTCSessionDescription(tunedAnswer, answer.type));
+      finalAnswerSdp = tunedAnswer;
+    } catch (_) {
+      await pc.setLocalDescription(answer);
+    }
 
     _signaling.send('webrtc.answer', {
       'role': 'subscribe',
       'streamId': streamId,
       'type': 'answer',
-      'sdp': tunedAnswer,
+      'sdp': finalAnswerSdp,
     });
   }
 

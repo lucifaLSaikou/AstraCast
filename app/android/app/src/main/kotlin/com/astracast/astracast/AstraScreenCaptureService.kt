@@ -10,31 +10,51 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 
 /**
- * Foreground service of type `mediaProjection` required on Android 10-15 so
- * 1080p60 screen capture continues smoothly when switching to games or other apps.
+ * Foreground service of type `mediaProjection` required on Android 10-15.
+ * Must be started ONLY AFTER the user grants the MediaProjection consent dialog
+ * (which grants the `android:project_media` app-op), and BEFORE calling getMediaProjection().
  */
 class AstraScreenCaptureService : Service() {
     companion object {
+        private const val TAG = "AstraCaptureService"
         private const val CHANNEL_ID = "astracast_screen_capture"
         private const val NOTIFICATION_ID = 47788
         const val EXTRA_TITLE = "title"
         const val EXTRA_DESC = "description"
 
-        fun start(context: Context, title: String, description: String) {
+        @Volatile
+        private var pendingReadyCallback: ((Boolean, String?) -> Unit)? = null
+
+        fun start(
+            context: Context,
+            title: String,
+            description: String,
+            onReady: (Boolean, String?) -> Unit
+        ) {
+            pendingReadyCallback = onReady
             val intent = Intent(context, AstraScreenCaptureService::class.java).apply {
                 putExtra(EXTRA_TITLE, title)
                 putExtra(EXTRA_DESC, description)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to start foreground service", e)
+                val cb = pendingReadyCallback
+                pendingReadyCallback = null
+                cb?.invoke(false, e.message ?: "无法启动录屏前台服务")
             }
         }
 
         fun stop(context: Context) {
+            pendingReadyCallback = null
             context.stopService(Intent(context, AstraScreenCaptureService::class.java))
         }
     }
@@ -48,15 +68,30 @@ class AstraScreenCaptureService : Service() {
         createChannelIfNeeded()
         val notification = buildNotification(title, desc)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        val cb = pendingReadyCallback
+        pendingReadyCallback = null
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            cb?.invoke(true, null)
+        } catch (se: SecurityException) {
+            Log.e(TAG, "SecurityException starting mediaProjection FGS", se)
+            stopSelf()
+            cb?.invoke(false, "系统录屏权限未生效：${se.message}")
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected error starting mediaProjection FGS", e)
+            stopSelf()
+            cb?.invoke(false, e.message)
         }
+
         return START_NOT_STICKY
     }
 

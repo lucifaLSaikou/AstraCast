@@ -3,6 +3,7 @@
 
 # Build outputs
 dist/
+releases/
 build/
 *.exe
 *.dll

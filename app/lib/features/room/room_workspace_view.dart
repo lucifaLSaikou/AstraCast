@@ -217,6 +217,21 @@ class RoomWorkspaceView extends StatelessWidget {
                 children: [
                   _buildTopCommandBar(context, room),
                   const SizedBox(height: 12),
+                  if (controller.lastError != null) ...[
+                    _buildRoomAlertBanner(
+                      color: AstraColors.redshiftAlert,
+                      message: controller.lastError!,
+                      onDismiss: controller.clearError,
+                    ),
+                    const SizedBox(height: 10),
+                  ] else if (controller.statusNotice != null) ...[
+                    _buildRoomAlertBanner(
+                      color: AstraColors.starlightCyan,
+                      message: controller.statusNotice!,
+                      loading: true,
+                    ),
+                    const SizedBox(height: 10),
+                  ],
                   if (controller.isPublishing) ...[
                     _buildPublishingStatusStrip(context),
                     const SizedBox(height: 12),
@@ -351,6 +366,47 @@ class RoomWorkspaceView extends StatelessWidget {
               }
             },
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRoomAlertBanner({
+    required Color color,
+    required String message,
+    bool loading = false,
+    VoidCallback? onDismiss,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: color.withValues(alpha: 0.55)),
+      ),
+      child: Row(
+        children: [
+          if (loading)
+            SizedBox(
+              width: 15,
+              height: 15,
+              child: CircularProgressIndicator(strokeWidth: 2, color: color),
+            )
+          else
+            Icon(Icons.error_outline_rounded, color: color, size: 18),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: color),
+            ),
+          ),
+          if (onDismiss != null)
+            IconButton(
+              onPressed: onDismiss,
+              icon: Icon(Icons.close_rounded, size: 16, color: color),
+              visualDensity: VisualDensity.compact,
+            ),
         ],
       ),
     );
@@ -699,6 +755,25 @@ class RoomWorkspaceView extends StatelessWidget {
               ),
             ),
           ),
+
+          if (controller.lastError != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+              child: _buildRoomAlertBanner(
+                color: AstraColors.redshiftAlert,
+                message: controller.lastError!,
+                onDismiss: controller.clearError,
+              ),
+            )
+          else if (controller.statusNotice != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+              child: _buildRoomAlertBanner(
+                color: AstraColors.starlightCyan,
+                message: controller.statusNotice!,
+                loading: true,
+              ),
+            ),
 
           if (controller.isPublishing)
             Padding(

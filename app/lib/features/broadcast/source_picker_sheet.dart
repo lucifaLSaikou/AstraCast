@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/astra_models.dart';
@@ -14,7 +15,9 @@ Future<void> showAstraBroadcastPicker(
 ) async {
   if (Platform.isWindows) {
     controller.refreshWindowsSources();
+    await controller.refreshWebRtcDesktopSources();
   }
+  if (!context.mounted) return;
   final isWide = MediaQuery.sizeOf(context).width >= 760;
 
   if (isWide) {
@@ -25,7 +28,7 @@ Future<void> showAstraBroadcastPicker(
         backgroundColor: Colors.transparent,
         insetPadding: const EdgeInsets.all(24),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 680, maxHeight: 680),
+          constraints: const BoxConstraints(maxWidth: 680, maxHeight: 700),
           child: _BroadcastPickerContent(controller: controller),
         ),
       ),
@@ -56,6 +59,7 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
   late QualityPreset _preset;
   late bool _useNativeWin;
   CaptureSourceInfo? _selectedWinSource;
+  DesktopCapturerSource? _selectedDesktopSource;
 
   @override
   void initState() {
@@ -64,12 +68,31 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
     _useNativeWin = widget.controller.preferNativeWinCapture &&
         widget.controller.isWindowsNativeAvailable &&
         widget.controller.isConnectedToLocalHost;
+    _syncDefaultSelections();
+  }
+
+  void _syncDefaultSelections() {
     final list = widget.controller.winSources;
-    if (list.isNotEmpty) {
+    if (list.isNotEmpty && _selectedWinSource == null) {
       _selectedWinSource = list.firstWhere(
         (s) => !s.isWindow && s.isPrimary,
         orElse: () => list.first,
       );
+    }
+    final webList = widget.controller.webRtcDesktopSources;
+    if (webList.isNotEmpty && _selectedDesktopSource == null) {
+      _selectedDesktopSource = webList.firstWhere(
+        (s) => s.type == SourceType.Screen,
+        orElse: () => webList.first,
+      );
+    }
+  }
+
+  Future<void> _refreshAllSources() async {
+    widget.controller.refreshWindowsSources();
+    await widget.controller.refreshWebRtcDesktopSources();
+    if (mounted) {
+      setState(() => _syncDefaultSelections());
     }
   }
 
@@ -78,9 +101,16 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
     final canUseNativeWin = Platform.isWindows &&
         widget.controller.isWindowsNativeAvailable &&
         widget.controller.isConnectedToLocalHost;
+    final activeNative = _useNativeWin && canUseNativeWin;
 
     final monitors = widget.controller.winSources.where((s) => !s.isWindow).toList();
     final windows = widget.controller.winSources.where((s) => s.isWindow).toList();
+    final rtcScreens = widget.controller.webRtcDesktopSources
+        .where((s) => s.type == SourceType.Screen)
+        .toList();
+    final rtcWindows = widget.controller.webRtcDesktopSources
+        .where((s) => s.type == SourceType.Window)
+        .toList();
 
     return NebulaGlassCard(
       borderRadius: 24,
@@ -234,18 +264,20 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                     Icon(
                       Icons.memory_rounded,
                       size: 20,
-                      color: canUseNativeWin
+                      color: activeNative
                           ? AstraColors.emeraldSignal
-                          : AstraColors.stardustMuted,
+                          : AstraColors.starlightCyan,
                     ),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          const Text(
-                            'Windows 原生 DXGI + NVENC/MFT 硬件编码直推',
-                            style: TextStyle(
+                          Text(
+                            activeNative
+                                ? 'Windows 原生 DXGI + NVENC/MFT 硬件编码直推'
+                                : 'Windows 标准 WebRTC 60fps 桌面推流',
+                            style: const TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w700,
                               color: AstraColors.stardustPrimary,
@@ -253,10 +285,10 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                           ),
                           Text(
                             canUseNativeWin
-                                ? '已就绪 · 1080p60 硬件编码 ~1.6ms 极低 CPU 占用'
+                                ? '已就绪 · 1080p60 硬件编码 ~1.8ms 极低 CPU 占用'
                                 : (widget.controller.isConnectedToLocalHost
-                                    ? '未加载 astracast_capture.dll，将使用标准 WebRTC 采集'
-                                    : '远程中继模式将自动使用标准 WebRTC 硬件编码推流'),
+                                    ? '未加载 astracast_capture.dll，使用标准 WebRTC 60fps 采集'
+                                    : '云端中继模式使用标准 WebRTC 60fps 推流，支持任意显示器与窗口'),
                             style: const TextStyle(
                               fontSize: 11.5,
                               color: AstraColors.stardustSecondary,
@@ -266,7 +298,7 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                       ),
                     ),
                     Switch(
-                      value: _useNativeWin && canUseNativeWin,
+                      value: activeNative,
                       activeThumbColor: AstraColors.starlightCyan,
                       onChanged: canUseNativeWin
                           ? (v) => setState(() => _useNativeWin = v)
@@ -275,50 +307,63 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                   ],
                 ),
               ),
-              if (_useNativeWin && canUseNativeWin) ...[
-                const SizedBox(height: 14),
-                Row(
-                  children: [
-                    const Text(
-                      '选择投映画面源（显示器 / 窗口）',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w700,
-                        color: AstraColors.starlightCyan,
-                      ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  const Text(
+                    '选择投映画面源（显示器 / 窗口）',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                      color: AstraColors.starlightCyan,
                     ),
-                    const Spacer(),
-                    TextButton.icon(
-                      onPressed: () {
-                        widget.controller.refreshWindowsSources();
-                        setState(() {});
-                      },
-                      icon: const Icon(Icons.refresh_rounded, size: 16),
-                      label: const Text('刷新列表'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 200),
-                  child: ListView(
-                    shrinkWrap: true,
-                    children: [
-                      for (final src in [...monitors, ...windows])
-                        _SourceTile(
-                          source: src,
-                          selected: _selectedWinSource == src ||
-                              (_selectedWinSource != null &&
-                                  _selectedWinSource!.isWindow == src.isWindow &&
-                                  _selectedWinSource!.hwnd == src.hwnd &&
-                                  _selectedWinSource!.adapterIndex == src.adapterIndex &&
-                                  _selectedWinSource!.outputIndex == src.outputIndex),
-                          onTap: () => setState(() => _selectedWinSource = src),
-                        ),
-                    ],
                   ),
-                ),
-              ],
+                  const Spacer(),
+                  TextButton.icon(
+                    onPressed: _refreshAllSources,
+                    icon: const Icon(Icons.refresh_rounded, size: 16),
+                    label: const Text('刷新列表'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 200),
+                child: activeNative
+                    ? ListView(
+                        shrinkWrap: true,
+                        children: [
+                          for (final src in [...monitors, ...windows])
+                            _SourceTile(
+                              title: src.name,
+                              badge: '${src.width}×${src.height}',
+                              isWindow: src.isWindow,
+                              selected: _selectedWinSource == src ||
+                                  (_selectedWinSource != null &&
+                                      _selectedWinSource!.isWindow == src.isWindow &&
+                                      _selectedWinSource!.hwnd == src.hwnd &&
+                                      _selectedWinSource!.adapterIndex == src.adapterIndex &&
+                                      _selectedWinSource!.outputIndex == src.outputIndex),
+                              onTap: () => setState(() => _selectedWinSource = src),
+                            ),
+                        ],
+                      )
+                    : ListView(
+                        shrinkWrap: true,
+                        children: [
+                          for (final src in [...rtcScreens, ...rtcWindows])
+                            _SourceTile(
+                              title: src.name.trim().isNotEmpty
+                                  ? src.name.trim()
+                                  : (src.type == SourceType.Screen ? '整个显示器 (${src.id})' : '窗口 (${src.id})'),
+                              badge: src.type == SourceType.Screen ? '显示器' : '窗口',
+                              isWindow: src.type == SourceType.Window,
+                              selected: _selectedDesktopSource?.id == src.id,
+                              onTap: () => setState(() => _selectedDesktopSource = src),
+                            ),
+                        ],
+                      ),
+              ),
             ] else ...[
               Container(
                 padding: const EdgeInsets.all(14),
@@ -340,7 +385,7 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                       child: Text(
                         Platform.isIOS
                             ? 'iOS 将通过 ReplayKit 系统广播扩展与 VideoToolbox 硬件编码器共享全屏画面，点击下方按钮后请在系统弹窗确认「开始直播」。'
-                            : 'Android 将启动系统 MediaProjection 前台保活服务与 MediaCodec 硬件编码器共享屏幕，请允许系统录屏授权。',
+                            : 'Android 将先弹出系统录屏授权确认（请点击「立即开始」），随后自动启动前台保活服务与 MediaCodec 硬件编码器。',
                         style: const TextStyle(
                           fontSize: 12.5,
                           color: AstraColors.stardustSecondary,
@@ -370,7 +415,8 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                     widget.controller.startScreenShare(
                       preset: _preset,
                       windowsSource: _selectedWinSource,
-                      forceUseNativeWindows: _useNativeWin && canUseNativeWin,
+                      desktopSource: _selectedDesktopSource,
+                      forceUseNativeWindows: activeNative,
                     );
                   },
                 ),
@@ -385,12 +431,16 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
 
 class _SourceTile extends StatelessWidget {
   const _SourceTile({
-    required this.source,
+    required this.title,
+    required this.badge,
+    required this.isWindow,
     required this.selected,
     required this.onTap,
   });
 
-  final CaptureSourceInfo source;
+  final String title;
+  final String badge;
+  final bool isWindow;
   final bool selected;
   final VoidCallback onTap;
 
@@ -415,9 +465,7 @@ class _SourceTile extends StatelessWidget {
           child: Row(
             children: [
               Icon(
-                source.isWindow
-                    ? Icons.web_asset_rounded
-                    : Icons.monitor_rounded,
+                isWindow ? Icons.web_asset_rounded : Icons.monitor_rounded,
                 size: 18,
                 color: selected
                     ? AstraColors.starlightCyan
@@ -426,7 +474,7 @@ class _SourceTile extends StatelessWidget {
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  source.name,
+                  title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
@@ -444,7 +492,7 @@ class _SourceTile extends StatelessWidget {
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Text(
-                  '${source.width}×${source.height}',
+                  badge,
                   style: AstraTheme.telemetryStyle.copyWith(fontSize: 11),
                 ),
               ),

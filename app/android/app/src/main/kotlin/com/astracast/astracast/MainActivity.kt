@@ -16,8 +16,17 @@ class MainActivity : FlutterActivity() {
                     "prepareScreenCapture" -> {
                         val title = call.argument<String>("title") ?: "AstraCast 星穹映界正在共享屏幕"
                         val desc = call.argument<String>("description") ?: "1080p60 硬件加速投映中"
-                        AstraScreenCaptureService.start(this, title, desc)
-                        result.success(true)
+                        // Reply ONLY after startForeground(FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) completes,
+                        // eliminating any race with MediaProjectionManager.getMediaProjection() on Android 14/15.
+                        AstraScreenCaptureService.start(this, title, desc) { ok, err ->
+                            runOnUiThread {
+                                if (ok) {
+                                    result.success(true)
+                                } else {
+                                    result.error("FGS_ERROR", err ?: "无法启动录屏前台服务", null)
+                                }
+                            }
+                        }
                     }
                     "stopScreenCapture" -> {
                         AstraScreenCaptureService.stop(this)
