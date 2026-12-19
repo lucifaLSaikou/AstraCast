@@ -112,6 +112,7 @@ type Stream struct {
 	trackReadySet bool
 	subscribers   map[string]*subscriberSession // peerID -> session
 	lastPLI       time.Time
+	lastREMB      time.Time
 	cachedConfig  []byte // cached Annex-B SPS/PPS for native_ingest
 }
 
@@ -394,7 +395,7 @@ func (e *Engine) CreateSubscriberOffer(
 		return "", fmt.Errorf("subscriber add track: %w", err)
 	}
 
-	// Read incoming RTCP packets from viewer (PLI/FIR/NACK) and forward throttled keyframe requests to publisher.
+	// Read incoming RTCP packets from viewer (PLI/FIR/REMB) and forward throttled feedback to publisher.
 	go func() {
 		rtcpBuf := make([]byte, 1500)
 		for {
@@ -407,9 +408,13 @@ func (e *Engine) CreateSubscriberOffer(
 				continue
 			}
 			for _, p := range pkts {
-				switch p.(type) {
+				switch pkt := p.(type) {
 				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 					s.RequestKeyframe()
+				case *rtcp.ReceiverEstimatedMaximumBitrate:
+					if pkt.Bitrate > 0 {
+						s.ForwardBitrateEstimate(uint64(pkt.Bitrate))
+					}
 				}
 			}
 		}
@@ -559,6 +564,33 @@ func (s *Stream) RequestKeyframe() {
 	}
 	if onIDR != nil {
 		onIDR()
+	}
+}
+
+// ForwardBitrateEstimate relays viewer congestion control (REMB) back to the publisher so
+// upload bitrate smoothly adapts to the bottleneck link (e.g. a 5 Mbps cloud relay egress).
+func (s *Stream) ForwardBitrateEstimate(bitrateBps uint64) {
+	s.mu.Lock()
+	if s.closed || time.Since(s.lastREMB) < 500*time.Millisecond {
+		s.mu.Unlock()
+		return
+	}
+	s.lastREMB = time.Now()
+	pubPC := s.pubPC
+	ssrc := s.pubSSRC
+	s.mu.Unlock()
+
+	if pubPC != nil && ssrc != 0 {
+		// Clamp minimum floor to 300 kbps so video stays alive under severe congestion.
+		if bitrateBps < 300_000 {
+			bitrateBps = 300_000
+		}
+		_ = pubPC.WriteRTCP([]rtcp.Packet{
+			&rtcp.ReceiverEstimatedMaximumBitrate{
+				Bitrate: float32(bitrateBps),
+				SSRCs:   []uint32{uint32(ssrc)},
+			},
+		})
 	}
 }
 

@@ -16,8 +16,10 @@ class SdpOptimizer {
     final lines = sdp.split('\r\n');
     if (lines.length < 4) return sdp;
 
-    final startKbps = startBitrateKbps ?? (maxBitrateKbps * 0.65).round();
-    final minKbps = (maxBitrateKbps * 0.25).round().clamp(500, 3000);
+    // Gentle congestion-friendly ramp: low min-bitrate lets WebRTC GCC adapt cleanly
+    // down to 3-5 Mbps cloud links instead of starving & freezing the decoder.
+    final startKbps = startBitrateKbps ?? (maxBitrateKbps * 0.45).round().clamp(600, 4000);
+    final minKbps = (maxBitrateKbps * 0.12).round().clamp(300, 1000);
 
     // Find video section bounds and collect H264 payload types
     int videoIdx = -1;

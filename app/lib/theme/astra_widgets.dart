@@ -227,7 +227,10 @@ class NebulaGlassCard extends StatelessWidget {
                 width: highlight ? 1.3 : 1.0,
               ),
             ),
-            child: child,
+            child: Material(
+              type: MaterialType.transparency,
+              child: child,
+            ),
           ),
         ),
       ),

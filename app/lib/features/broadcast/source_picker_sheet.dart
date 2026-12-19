@@ -15,21 +15,25 @@ Future<void> showAstraBroadcastPicker(
 ) async {
   if (Platform.isWindows) {
     controller.refreshWindowsSources();
-    await controller.refreshWebRtcDesktopSources();
   }
-  if (!context.mounted) return;
-  final isWide = MediaQuery.sizeOf(context).width >= 760;
+  final screenSize = MediaQuery.sizeOf(context);
+  final isWide = screenSize.width >= 760;
 
   if (isWide) {
+    final dialogW = (screenSize.width - 48).clamp(360.0, 680.0);
+    final dialogMaxH = (screenSize.height - 48).clamp(420.0, 720.0);
     await showDialog<void>(
       context: context,
       barrierColor: const Color(0xAA02040D),
       builder: (_) => Dialog(
         backgroundColor: Colors.transparent,
         insetPadding: const EdgeInsets.all(24),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 680, maxHeight: 700),
-          child: _BroadcastPickerContent(controller: controller),
+        child: SizedBox(
+          width: dialogW,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: dialogMaxH),
+            child: _BroadcastPickerContent(controller: controller),
+          ),
         ),
       ),
     );
@@ -64,11 +68,23 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
   @override
   void initState() {
     super.initState();
-    _preset = widget.controller.selectedPreset;
+    // When connected to a remote cloud relay, suggest relay-friendly preset if currently on 12Mbps Ultra.
+    final current = widget.controller.selectedPreset;
+    _preset = (!widget.controller.isConnectedToLocalHost && current == QualityPreset.ultra)
+        ? QualityPreset.relaySmooth
+        : current;
     _useNativeWin = widget.controller.preferNativeWinCapture &&
         widget.controller.isWindowsNativeAvailable &&
         widget.controller.isConnectedToLocalHost;
     _syncDefaultSelections();
+    if (Platform.isWindows) {
+      // Load WebRTC desktop sources asynchronously after dialog opens so UI never blocks.
+      widget.controller.refreshWebRtcDesktopSources().then((_) {
+        if (mounted) {
+          setState(() => _syncDefaultSelections());
+        }
+      });
+    }
   }
 
   void _syncDefaultSelections() {
@@ -96,12 +112,114 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
     }
   }
 
+  Widget _buildPresetGrid(bool twoColumns) {
+    final presets = QualityPreset.values;
+    if (!twoColumns) {
+      return Column(
+        children: [
+          for (int i = 0; i < presets.length; i++) ...[
+            _buildPresetCard(presets[i]),
+            if (i != presets.length - 1) const SizedBox(height: 8),
+          ],
+        ],
+      );
+    }
+
+    final rows = <Widget>[];
+    for (int i = 0; i < presets.length; i += 2) {
+      rows.add(
+        Row(
+          children: [
+            Expanded(child: _buildPresetCard(presets[i])),
+            const SizedBox(width: 10),
+            Expanded(
+              child: i + 1 < presets.length
+                  ? _buildPresetCard(presets[i + 1])
+                  : const SizedBox.shrink(),
+            ),
+          ],
+        ),
+      );
+      if (i + 2 < presets.length) {
+        rows.add(const SizedBox(height: 10));
+      }
+    }
+    return Column(children: rows);
+  }
+
+  Widget _buildPresetCard(QualityPreset p) {
+    final selected = p == _preset;
+    return InkWell(
+      onTap: () => setState(() => _preset = p),
+      borderRadius: BorderRadius.circular(14),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        decoration: BoxDecoration(
+          color: selected
+              ? AstraColors.starlightCyan.withValues(alpha: 0.14)
+              : const Color(0x66090E22),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: selected ? AstraColors.starlightCyan : AstraColors.borderSubtle,
+            width: selected ? 1.5 : 1.0,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Flexible(
+                  child: Text(
+                    p.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: selected
+                          ? AstraColors.starlightCyan
+                          : AstraColors.stardustPrimary,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  p.subtitle,
+                  style: AstraTheme.telemetryStyle.copyWith(
+                    fontSize: 11,
+                    color: selected
+                        ? AstraColors.supernovaGold
+                        : AstraColors.stardustSecondary,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              p.description,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11,
+                color: AstraColors.stardustMuted,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final canUseNativeWin = Platform.isWindows &&
         widget.controller.isWindowsNativeAvailable &&
         widget.controller.isConnectedToLocalHost;
     final activeNative = _useNativeWin && canUseNativeWin;
+    final twoCols = MediaQuery.sizeOf(context).width >= 580;
 
     final monitors = widget.controller.winSources.where((s) => !s.isWindow).toList();
     final windows = widget.controller.winSources.where((s) => s.isWindow).toList();
@@ -115,7 +233,7 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
     return NebulaGlassCard(
       borderRadius: 24,
       blurSigma: 22,
-      backgroundColor: const Color(0xE80C122A),
+      backgroundColor: const Color(0xEB0C122A),
       padding: const EdgeInsets.all(22),
       child: SingleChildScrollView(
         child: Column(
@@ -150,7 +268,7 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                         ),
                       ),
                       Text(
-                        '硬件加速低延迟编码，支持多端同时超清观星',
+                        '硬件加速低延迟编码，自动适配局域网与公网带宽',
                         style: TextStyle(
                           fontSize: 12.5,
                           color: AstraColors.stardustSecondary,
@@ -165,92 +283,31 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                 ),
               ],
             ),
-            const SizedBox(height: 18),
-
-            // Quality Presets
-            const Text(
-              '选择画质与帧率档位',
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w700,
-                color: AstraColors.starlightCyan,
-              ),
-            ),
-            const SizedBox(height: 10),
-            GridView.count(
-              crossAxisCount: MediaQuery.sizeOf(context).width >= 560 ? 2 : 1,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              crossAxisSpacing: 10,
-              mainAxisSpacing: 10,
-              childAspectRatio: MediaQuery.sizeOf(context).width >= 560 ? 2.75 : 3.6,
-              children: QualityPreset.values.map((p) {
-                final selected = p == _preset;
-                return InkWell(
-                  onTap: () => setState(() => _preset = p),
-                  borderRadius: BorderRadius.circular(14),
-                  child: AnimatedContainer(
-                    duration: const Duration(milliseconds: 160),
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                    decoration: BoxDecoration(
-                      color: selected
-                          ? AstraColors.starlightCyan.withValues(alpha: 0.14)
-                          : const Color(0x66090E22),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: selected
-                            ? AstraColors.starlightCyan
-                            : AstraColors.borderSubtle,
-                        width: selected ? 1.5 : 1.0,
-                      ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Row(
-                          children: [
-                            Text(
-                              p.title,
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w700,
-                                color: selected
-                                    ? AstraColors.starlightCyan
-                                    : AstraColors.stardustPrimary,
-                              ),
-                            ),
-                            const Spacer(),
-                            Text(
-                              p.subtitle,
-                              style: AstraTheme.telemetryStyle.copyWith(
-                                fontSize: 11,
-                                color: selected
-                                    ? AstraColors.supernovaGold
-                                    : AstraColors.stardustSecondary,
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 3),
-                        Text(
-                          p.description,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 11,
-                            color: AstraColors.stardustMuted,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                );
-              }).toList(),
-            ),
             const SizedBox(height: 16),
 
-            // Platform-specific Hardware Engine Section
+            // Quality Presets (pure Column/Row — never triggers RenderViewport intrinsic crash in Dialog!)
+            Row(
+              children: [
+                const Text(
+                  '选择画质与帧率档位',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: AstraColors.starlightCyan,
+                  ),
+                ),
+                const Spacer(),
+                if (!widget.controller.isConnectedToLocalHost)
+                  const Text(
+                    '云端中继推荐「云端丝滑」或「量子流畅」',
+                    style: TextStyle(fontSize: 11, color: AstraColors.supernovaGold),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            _buildPresetGrid(twoCols),
+            const SizedBox(height: 16),
+
             if (Platform.isWindows) ...[
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -327,42 +384,60 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                 ],
               ),
               const SizedBox(height: 6),
+              // Use SingleChildScrollView + Column (never ListView inside Dialog!)
               ConstrainedBox(
                 constraints: const BoxConstraints(maxHeight: 200),
-                child: activeNative
-                    ? ListView(
-                        shrinkWrap: true,
-                        children: [
-                          for (final src in [...monitors, ...windows])
-                            _SourceTile(
-                              title: src.name,
-                              badge: '${src.width}×${src.height}',
-                              isWindow: src.isWindow,
-                              selected: _selectedWinSource == src ||
-                                  (_selectedWinSource != null &&
-                                      _selectedWinSource!.isWindow == src.isWindow &&
-                                      _selectedWinSource!.hwnd == src.hwnd &&
-                                      _selectedWinSource!.adapterIndex == src.adapterIndex &&
-                                      _selectedWinSource!.outputIndex == src.outputIndex),
-                              onTap: () => setState(() => _selectedWinSource = src),
-                            ),
-                        ],
-                      )
-                    : ListView(
-                        shrinkWrap: true,
-                        children: [
-                          for (final src in [...rtcScreens, ...rtcWindows])
-                            _SourceTile(
-                              title: src.name.trim().isNotEmpty
-                                  ? src.name.trim()
-                                  : (src.type == SourceType.Screen ? '整个显示器 (${src.id})' : '窗口 (${src.id})'),
-                              badge: src.type == SourceType.Screen ? '显示器' : '窗口',
-                              isWindow: src.type == SourceType.Window,
-                              selected: _selectedDesktopSource?.id == src.id,
-                              onTap: () => setState(() => _selectedDesktopSource = src),
-                            ),
-                        ],
-                      ),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: activeNative
+                        ? [
+                            for (final src in [...monitors, ...windows])
+                              _SourceTile(
+                                title: src.name,
+                                badge: '${src.width}×${src.height}',
+                                isWindow: src.isWindow,
+                                selected: _selectedWinSource == src ||
+                                    (_selectedWinSource != null &&
+                                        _selectedWinSource!.isWindow == src.isWindow &&
+                                        _selectedWinSource!.hwnd == src.hwnd &&
+                                        _selectedWinSource!.adapterIndex == src.adapterIndex &&
+                                        _selectedWinSource!.outputIndex == src.outputIndex),
+                                onTap: () => setState(() => _selectedWinSource = src),
+                              ),
+                            if (monitors.isEmpty && windows.isEmpty)
+                              const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: Text(
+                                  '未检测到画面源，请点击右上角刷新列表',
+                                  style: TextStyle(fontSize: 12, color: AstraColors.stardustMuted),
+                                ),
+                              ),
+                          ]
+                        : [
+                            for (final src in [...rtcScreens, ...rtcWindows])
+                              _SourceTile(
+                                title: src.name.trim().isNotEmpty
+                                    ? src.name.trim()
+                                    : (src.type == SourceType.Screen
+                                        ? '整个显示器 (${src.id})'
+                                        : '窗口 (${src.id})'),
+                                badge: src.type == SourceType.Screen ? '显示器' : '窗口',
+                                isWindow: src.type == SourceType.Window,
+                                selected: _selectedDesktopSource?.id == src.id,
+                                onTap: () => setState(() => _selectedDesktopSource = src),
+                              ),
+                            if (rtcScreens.isEmpty && rtcWindows.isEmpty)
+                              const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: Text(
+                                  '正在等待桌面源枚举，请点击刷新列表',
+                                  style: TextStyle(fontSize: 12, color: AstraColors.stardustMuted),
+                                ),
+                              ),
+                          ],
+                  ),
+                ),
               ),
             ] else ...[
               Container(
@@ -398,7 +473,7 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
               ),
             ],
 
-            const SizedBox(height: 20),
+            const SizedBox(height: 18),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [

@@ -641,8 +641,14 @@ class AstraCastController extends ChangeNotifier {
         final params = sender.parameters;
         params.degradationPreference = RTCDegradationPreference.MAINTAIN_FRAMERATE;
         if (params.encodings != null && params.encodings!.isNotEmpty) {
-          params.encodings!.first.maxBitrate = preset.bitrateKbps * 1000;
-          params.encodings!.first.maxFramerate = preset.fps;
+          final enc = params.encodings!.first;
+          enc.maxBitrate = preset.bitrateKbps * 1000;
+          enc.maxFramerate = preset.fps;
+          // On Android, flutter_webrtc captures the full native 2K+/3K display panel;
+          // downscaling by 1.5x–2.0x dramatically cuts encode latency & packet loss over cloud relays.
+          if (Platform.isAndroid) {
+            enc.scaleResolutionDownBy = preset.height <= 720 ? 2.0 : 1.5;
+          }
         }
         await sender.setParameters(params);
       } catch (_) {
