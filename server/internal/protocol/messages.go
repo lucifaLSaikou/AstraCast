@@ -33,6 +33,7 @@ type RoomCreateRequest struct {
 	Platform      string `json:"platform"`
 	Password      string `json:"password,omitempty"`
 	PreferredCode string `json:"preferredCode,omitempty"`
+	AstroDxDuel   bool   `json:"astrodxDuel,omitempty"`
 }
 
 // RoomJoinRequest joins an existing room via 6-character code.
@@ -41,6 +42,7 @@ type RoomJoinRequest struct {
 	DisplayName string `json:"displayName"`
 	Platform    string `json:"platform"`
 	Password    string `json:"password,omitempty"`
+	AstroDxDuel bool   `json:"astrodxDuel,omitempty"`
 }
 
 // MemberInfo represents a connected user in a room.
@@ -69,7 +71,93 @@ type StreamInfo struct {
 	Mode           string `json:"mode"` // webrtc | native_ingest
 	HasAudio       bool   `json:"hasAudio,omitempty"`
 	AudioCodec     string `json:"audioCodec,omitempty"`
+	SyncDelayMs    int    `json:"syncDelayMs,omitempty"`
 	ViewerCount    int    `json:"viewerCount"`
+}
+
+// DuelSongInfo describes the currently detected or selected AstroDX chart in a Duel room.
+type DuelSongInfo struct {
+	ChartID     string `json:"chartId,omitempty"`
+	ChartType   string `json:"chartType,omitempty"` // DX | ST | CUSTOM
+	Title       string `json:"title"`
+	Artist      string `json:"artist,omitempty"`
+	Difficulty  string `json:"difficulty,omitempty"` // Basic | Advanced | Expert | Master | Re:Master
+	Level       string `json:"level,omitempty"`      // 14.6 | 13+
+	Charter     string `json:"charter,omitempty"`
+	BPM         string `json:"bpm,omitempty"`
+	CoverURL    string `json:"coverUrl,omitempty"`
+	DetectedBy  string `json:"detectedBy,omitempty"`
+	UpdatedAtMs int64  `json:"updatedAtMs,omitempty"`
+}
+
+// DuelPlayerLive captures a player's live gameplay achievement, screen phase, and sync offset.
+type DuelPlayerLive struct {
+	StreamID     string  `json:"streamId"`
+	PlayerName   string  `json:"playerName"`
+	Rate         float64 `json:"rate"`
+	DeltaFrom101 float64 `json:"deltaFrom101"`
+	DelayMs      int     `json:"delayMs"`
+	ScreenState  string  `json:"screenState,omitempty"` // IDLE | INTRO | PLAYING | RESULT
+	PlayStartMs  int64   `json:"playStartMs,omitempty"`
+	UpdatedAtMs  int64   `json:"updatedAtMs,omitempty"`
+}
+
+// DuelPlayerResult stores the parsed AstroDX settlement screen metrics for final ranking.
+type DuelPlayerResult struct {
+	StreamID    string  `json:"streamId"`
+	PeerID      string  `json:"peerId,omitempty"`
+	PlayerName  string  `json:"playerName"`
+	Achievement float64 `json:"achievement"`
+	Rank        string  `json:"rank"`
+	Critical    int     `json:"critical"`
+	Perfect     int     `json:"perfect"`
+	Great       int     `json:"great"`
+	Good        int     `json:"good"`
+	Miss        int     `json:"miss"`
+	Early       int     `json:"early"`
+	Late        int     `json:"late"`
+	DxScore     int     `json:"dxScore"`
+	ComboBadge  string  `json:"comboBadge,omitempty"` // AP+ | AP | FC+ | FC | CLEAR
+	UpdatedAtMs int64   `json:"updatedAtMs,omitempty"`
+}
+
+// DuelState holds synchronized AstroDX Duel Room state broadcast to all spectators and host renderers.
+type DuelState struct {
+	Phase          string                      `json:"phase"` // GAMEPLAY | RESULTS
+	Song           *DuelSongInfo               `json:"song,omitempty"`
+	LivePlayers    map[string]DuelPlayerLive   `json:"livePlayers,omitempty"`
+	Results        map[string]DuelPlayerResult `json:"results,omitempty"`
+	SyncEnabled    bool                        `json:"syncEnabled"`
+	StreamDelaysMs map[string]int              `json:"streamDelaysMs,omitempty"`
+	AudioFocusID   string                      `json:"audioFocusId,omitempty"`
+	AudioMode      string                      `json:"audioMode,omitempty"` // SINGLE_FOCUS | MIX_SYNC
+	HostRendererOn bool                        `json:"hostRendererOn,omitempty"`
+	RoundNumber    int                         `json:"roundNumber"`
+	UpdatedAtMs    int64                       `json:"updatedAtMs"`
+}
+
+// DuelUpdateRequest merges partial state updates into the room's AstroDX Duel state.
+type DuelUpdateRequest struct {
+	Phase          *string                      `json:"phase,omitempty"`
+	Song           *DuelSongInfo                `json:"song,omitempty"`
+	ClearSong      bool                         `json:"clearSong,omitempty"`
+	LivePlayers    map[string]DuelPlayerLive    `json:"livePlayers,omitempty"`
+	Results        map[string]DuelPlayerResult  `json:"results,omitempty"`
+	SyncEnabled    *bool                        `json:"syncEnabled,omitempty"`
+	StreamDelaysMs map[string]int               `json:"streamDelaysMs,omitempty"`
+	AudioFocusID   *string                      `json:"audioFocusId,omitempty"`
+	AudioMode      *string                      `json:"audioMode,omitempty"`
+	HostRendererOn *bool                        `json:"hostRendererOn,omitempty"`
+}
+
+// DuelResetRequest resets scores, results, and sync delays for a new AstroDX duel round.
+type DuelResetRequest struct {
+	ClearSong bool `json:"clearSong,omitempty"`
+}
+
+// StreamSyncDelaysRequest updates per-stream SFU playback delay (0..12000ms) for synchronized multi-POV gameplay.
+type StreamSyncDelaysRequest struct {
+	DelaysMs map[string]int `json:"delaysMs"`
 }
 
 // RoomSnapshot captures the complete room state for synchronization.
@@ -79,9 +167,11 @@ type RoomSnapshot struct {
 	RoomName    string        `json:"roomName"`
 	HostPeerID  string        `json:"hostPeerId"`
 	HasPass     bool          `json:"hasPassword"`
+	AstroDxDuel bool          `json:"astrodxDuel,omitempty"`
 	Members     []MemberInfo  `json:"members"`
 	Streams     []StreamInfo  `json:"streams"`
 	ChatHistory []ChatMessage `json:"chatHistory,omitempty"`
+	DuelState   *DuelState    `json:"duelState,omitempty"`
 }
 
 // ChatSendRequest sends a room chat message or tournament bot command (e.g. "!ban 2").
@@ -139,6 +229,7 @@ type PublishStopRequest struct {
 // StreamSubscribeRequest subscribes a viewer to a published stream.
 type StreamSubscribeRequest struct {
 	StreamID string `json:"streamId"`
+	Synced   bool   `json:"synced,omitempty"`
 }
 
 // StreamKeyframeRequest requests an immediate IDR keyframe for a stream.
@@ -191,6 +282,7 @@ type DiscoveryBeacon struct {
 	HostIP         string `json:"hostIp"`
 	WSPort         int    `json:"wsPort"`
 	HasPassword    bool   `json:"hasPassword"`
+	AstroDxDuel    bool   `json:"astrodxDuel,omitempty"`
 	MemberCount    int    `json:"memberCount"`
 	StreamingCount int    `json:"streamingCount"`
 	TimestampMs    int64  `json:"timestampMs"`

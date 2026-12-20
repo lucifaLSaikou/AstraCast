@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AstraCast · AstroDX 对决观战舞台 (1080p60)</title>
+    <link rel="stylesheet" href="/duel/assets/duel.css">
+</head>
+<body>
+<div class="viewport-root">
+    <div class="stage-canvas" id="stageCanvas">
+
+        <!-- 深空星云 + 星环拱门背景（与 KOA 3rd 比赛舞台一脉相承） -->
+        <div class="stage-bg">
+            <div class="bg-glow bg-glow-1"></div>
+            <div class="bg-glow bg-glow-2"></div>
+            <div class="bg-glow bg-glow-3"></div>
+            <svg class="astrolabe-arch" viewBox="0 0 900 900" aria-hidden="true">
+                <defs>
+                    <linearGradient id="duelArchGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                        <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.72"/>
+                        <stop offset="50%" stop-color="#a855f7" stop-opacity="0.88"/>
+                        <stop offset="100%" stop-color="#ff5a6e" stop-opacity="0.72"/>
+                    </linearGradient>
+                </defs>
+                <circle cx="450" cy="450" r="395" fill="none" stroke="url(#duelArchGrad)" stroke-width="5" stroke-dasharray="16 10" opacity="0.5"/>
+                <circle cx="450" cy="450" r="350" fill="none" stroke="url(#duelArchGrad)" stroke-width="2" opacity="0.45"/>
+                <circle cx="450" cy="450" r="300" fill="none" stroke="#c084fc" stroke-width="1.5" stroke-dasharray="4 14" opacity="0.38"/>
+                <polygon points="450,82 478,195 590,220 478,245 450,358 422,245 310,220 422,195" fill="url(#duelArchGrad)" opacity="0.14"/>
+            </svg>
+            <div class="bg-grid-floor"></div>
+        </div>
+
+        <!-- 顶部个人对决抬头栏（无队伍，动态显示 1v1 / 1v1v1 / 1v1v1v1...） -->
+        <header class="duel-header">
+            <div class="hdr-left">
+                <div class="hdr-emblem">
+                    <svg viewBox="0 0 64 64" width="32" height="32" aria-hidden="true">
+                        <defs>
+                            <linearGradient id="duelLogoG" x1="0%" y1="0%" x2="100%" y2="100%">
+                                <stop offset="0%" stop-color="#38bdf8"/>
+                                <stop offset="50%" stop-color="#a855f7"/>
+                                <stop offset="100%" stop-color="#ff5a6e"/>
+                            </linearGradient>
+                        </defs>
+                        <rect x="14" y="14" width="36" height="36" transform="rotate(45 32 32)" fill="rgba(10,14,32,0.85)" stroke="url(#duelLogoG)" stroke-width="2.8"/>
+                        <polygon points="32,18 36,28 46,32 36,36 32,46 28,36 18,32 28,28" fill="#f8fafc"/>
+                    </svg>
+                </div>
+                <div class="hdr-brand-text">
+                    <div class="hdr-title">ASTRODX DUEL ARENA</div>
+                    <div class="hdr-room-meta">
+                        <span id="hdrRoomName">AstraCast 对决房</span>
+                        <span> · 房间码 </span>
+                        <span class="hdr-room-code" id="hdrRoomCode">------</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="hdr-center">
+                <div class="versus-pill" id="versusBadge">1v1</div>
+                <div class="round-pill" id="roundBadge">ROUND #1</div>
+            </div>
+
+            <div class="hdr-right">
+                <div class="status-chip" id="syncBadge">⚡ LIVE · 等待同步</div>
+                <div class="status-chip" id="phaseBadge">🎮 个人对决中</div>
+            </div>
+        </header>
+
+        <!-- ========== 场景 1：个人对决画面（每位玩家窗口正下方独立得分条） ========== -->
+        <section class="scene-layer" id="sceneGameplay">
+            <div class="duel-grid count-2" id="duelGrid">
+                <div class="empty-arena" id="emptyArena">
+                    <div class="empty-arena-icon">✦</div>
+                    <h2>AstroDX 个人对决观战舞台已就绪</h2>
+                    <p>等待选手在 AstraCast 房间内开启屏幕投映。支持 1v1、1v1v1、1v1v1v1… 任意人数自动排版，开曲时自动捕获封面匹配官方 1,513 首曲库、实时追踪 101% 达成率、自动同步不同起手时间并在完曲后渲染结算排名！</p>
+                </div>
+            </div>
+
+            <!-- 底部当前曲目信息条（捕获入场界面自动匹配官方曲库或自制谱封面） -->
+            <footer class="now-playing-bar">
+                <div class="np-bg-blur" id="npBgBlur"></div>
+                <div class="np-jacket-wrap" id="npJacketWrap">
+                    <img class="np-jacket-img hidden" id="npJacketImg" alt="cover">
+                    <div class="np-jacket-placeholder" id="npJacketPlaceholder">♪</div>
+                </div>
+                <div class="np-meta">
+                    <div class="np-title-row">
+                        <span class="np-type-pill hidden" id="npTypePill">DX</span>
+                        <div class="np-title" id="npTitle">等待选手进入歌曲加载界面（自动识曲）...</div>
+                    </div>
+                    <div class="np-sub-row">
+                        <span>ARTIST <strong id="npArtist">-</strong></span>
+                        <span>·</span>
+                        <span>CHARTER <strong id="npCharter">-</strong></span>
+                        <span>·</span>
+                        <span>BPM <strong id="npBpm">-</strong></span>
+                    </div>
+                </div>
+                <div class="np-diff-pill hidden" id="npDiffPill">Master 14.6</div>
+                <div class="np-right-stats">
+                    <div class="np-stat-item">SOURCE <strong id="npSource">自动识曲待命</strong></div>
+                    <div class="np-stat-item">AUDIO <strong id="npAudioMode">单主声道</strong></div>
+                </div>
+            </footer>
+        </section>
+
+        <!-- ========== 场景 2：结算页面最终排名与判定详情 ========== -->
+        <section class="scene-layer hidden" id="sceneResults">
+            <div class="results-hero">
+                <div class="np-bg-blur" id="resHeroBg"></div>
+                <div class="results-hero-left">
+                    <img class="results-hero-jacket hidden" id="resHeroJacket" alt="cover">
+                    <div>
+                        <div class="results-hero-badge" id="resHeroBadge">ROUND #1 · FINAL RANKING</div>
+                        <div class="results-hero-title" id="resHeroTitle">AstroDX 对决结算排名</div>
+                        <div class="results-hero-sub" id="resHeroSub">等待识别各位选手结算页面成绩与判定详情...</div>
+                    </div>
+                </div>
+                <div class="np-diff-pill hidden" id="resHeroDiff">Master 14.6</div>
+            </div>
+
+            <div class="results-board" id="resultsBoard">
+                <!-- 动态渲染 #1, #2, #3... 最终排名卡片与 Critical/Perfect/Great/Good/Miss/Early/Late/DX Score -->
+            </div>
+        </section>
+
+    </div>
+</div>
+
+<!-- 浏览器音频解锁按钮 -->
+<button class="audio-unlock-pill hidden" id="audioUnlockBtn" onclick="DuelStage.unlockAudio()">
+    🔇 点击启用对决同步音频
+</button>
+
+<!-- 房主/导播悬浮控制条（OBS 源 ?mode=obs 自动隐藏） -->
+<div class="director-dock" id="directorDock">
+    <div class="dock-status" id="dockStatus">● 连接中</div>
+    <div class="dock-sep"></div>
+    <button class="dock-btn active" id="btnScenePlay" onclick="DuelStage.setPhase('GAMEPLAY')">🎮 对决画面</button>
+    <button class="dock-btn btn-gold" id="btnSceneResults" onclick="DuelStage.setPhase('RESULTS')">🏆 结算排名</button>
+    <div class="dock-sep"></div>
+    <button class="dock-btn btn-sync" id="btnAutoSync" onclick="DuelStage.runAutoSync()">⚡ 自动画面同步 (±10s)</button>
+    <button class="dock-btn" onclick="DuelStage.resetDelays()" title="将所有选手的 SFU 延迟清零">↺ 延迟归零</button>
+    <div class="dock-sep"></div>
+    <button class="dock-btn active" id="btnToggleVision" onclick="DuelStage.toggleVision()">🤖 AI识曲/识分/结算: 开</button>
+    <button class="dock-btn" onclick="DuelStage.openCatalogModal()">🎵 手动选曲</button>
+    <label class="dock-btn" style="cursor:pointer;margin:0" title="上传 AstroDX 入场/游玩/结算截图立即验证识别与排名渲染">
+        🧪 截图测试
+        <input type="file" id="testImgInput" accept="image/*" style="display:none" onchange="DuelStage.handleTestImageUpload(this)">
+    </label>
+    <button class="dock-btn" onclick="DuelStage.startNewRound()">✨ 新一局</button>
+    <button class="dock-btn" onclick="DuelStage.copyObsUrl()">📋 复制 OBS 源</button>
+</div>
+
+<!-- 官方 1,513 首 [DX]/[ST] 谱面库快速搜曲弹窗 -->
+<div class="modal-backdrop hidden" id="catalogModal" onclick="if(event.target===this) DuelStage.closeCatalogModal()">
+    <div class="modal-card">
+        <div class="modal-head">
+            <h3>🎵 官方谱面库手动锁定（已导入 <span id="catalogCountSpan">0</span> 首 [DX]/[ST]）</h3>
+            <button class="dock-btn" onclick="DuelStage.closeCatalogModal()">✕ 关闭</button>
+        </div>
+        <div class="modal-body">
+            <input class="search-input" id="catalogSearchInput" placeholder="输入曲名、曲师或谱师关键词搜索..." oninput="DuelStage.renderCatalogResults(this.value)">
+            <div class="catalog-list" id="catalogList"></div>
+        </div>
+    </div>
+</div>
+
+<div class="toast-banner hidden" id="toastBanner"></div>
+
+<script src="/duel/tesseract/tesseract.min.js"></script>
+<script src="/duel/assets/duel-rtc.js"></script>
+<script src="/duel/assets/duel-vision.js"></script>
+<script src="/duel/assets/duel.js"></script>
+</body>
+</html>

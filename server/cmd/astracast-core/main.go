@@ -16,6 +16,7 @@ import (
 
 	"astracast-core/internal/bridge"
 	"astracast-core/internal/discovery"
+	"astracast-core/internal/duelweb"
 	"astracast-core/internal/ingest"
 	"astracast-core/internal/protocol"
 	"astracast-core/internal/sfu"
@@ -35,6 +36,7 @@ func main() {
 	noDiscovery := flag.Bool("no-discovery", false, "disable LAN UDP room discovery broadcaster")
 	enableIngest := flag.Bool("native-ingest", true, "enable native hardware encoder ingest TCP listener (Windows NVENC & iOS ReplayKit)")
 	ingestAddr := flag.String("ingest-addr", "", "optional TCP listen address for native ingest (default 0.0.0.0:7789 with ephemeral fallback)")
+	coversDir := flag.String("covers-dir", "", "optional directory containing official AstroDX cover thumbnails for /api/duel/cover/")
 	flag.Parse()
 
 	if *mode == "edge-push" {
@@ -126,6 +128,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", hub.HandleWS)
 	mux.HandleFunc("/api/info", hub.HandleInfo)
+	duelweb.NewHandler(*coversDir).Register(mux)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))

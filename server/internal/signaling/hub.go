@@ -94,10 +94,49 @@ type room struct {
 	name        string
 	password    string
 	hostPeerID  string
+	astrodxDuel bool
 	members     map[string]*peerConn
 	joinedAt    map[string]int64
 	streams     map[string]*activeStream
 	chatHistory []protocol.ChatMessage
+	duel        *protocol.DuelState
+}
+
+func newDefaultDuelState() *protocol.DuelState {
+	return &protocol.DuelState{
+		Phase:          "GAMEPLAY",
+		LivePlayers:    make(map[string]protocol.DuelPlayerLive),
+		Results:        make(map[string]protocol.DuelPlayerResult),
+		SyncEnabled:    true,
+		StreamDelaysMs: make(map[string]int),
+		AudioMode:      "SINGLE_FOCUS",
+		RoundNumber:    1,
+		UpdatedAtMs:    time.Now().UnixMilli(),
+	}
+}
+
+func cloneDuelState(src *protocol.DuelState) *protocol.DuelState {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Song != nil {
+		s := *src.Song
+		cp.Song = &s
+	}
+	cp.LivePlayers = make(map[string]protocol.DuelPlayerLive, len(src.LivePlayers))
+	for k, v := range src.LivePlayers {
+		cp.LivePlayers[k] = v
+	}
+	cp.Results = make(map[string]protocol.DuelPlayerResult, len(src.Results))
+	for k, v := range src.Results {
+		cp.Results[k] = v
+	}
+	cp.StreamDelaysMs = make(map[string]int, len(src.StreamDelaysMs))
+	for k, v := range src.StreamDelaysMs {
+		cp.StreamDelaysMs[k] = v
+	}
+	return &cp
 }
 
 func (r *room) snapshot() protocol.RoomSnapshot {
@@ -126,9 +165,11 @@ func (r *room) snapshot() protocol.RoomSnapshot {
 		RoomName:    r.name,
 		HostPeerID:  r.hostPeerID,
 		HasPass:     r.password != "",
+		AstroDxDuel: r.astrodxDuel,
 		Members:     members,
 		Streams:     streams,
 		ChatHistory: history,
+		DuelState:   cloneDuelState(r.duel),
 	}
 }
 
@@ -176,6 +217,7 @@ func (h *Hub) DiscoveryBeacons() []protocol.DiscoveryBeacon {
 			RoomName:       r.name,
 			HostName:       hostName,
 			HasPassword:    r.password != "",
+			AstroDxDuel:    r.astrodxDuel,
 			MemberCount:    len(r.members),
 			StreamingCount: liveStreams,
 		})
@@ -314,6 +356,12 @@ func (h *Hub) dispatch(p *peerConn, env protocol.Envelope) {
 		h.handleStreamUnsubscribe(p, env.RequestID, env.Payload)
 	case "stream.keyframe":
 		h.handleKeyframe(p, env.Payload)
+	case "stream.sync.set":
+		h.handleStreamSyncSet(p, env.RequestID, env.Payload)
+	case "duel.update":
+		h.handleDuelUpdate(p, env.RequestID, env.Payload)
+	case "duel.reset":
+		h.handleDuelReset(p, env.RequestID, env.Payload)
 	case "webrtc.offer":
 		h.handleWebRTCOffer(p, env.RequestID, env.Payload)
 	case "webrtc.answer":
@@ -350,15 +398,21 @@ func (h *Hub) handleRoomCreate(p *peerConn, reqID string, raw json.RawMessage) {
 
 	h.mu.Lock()
 	code := h.resolvePreferredOrRandomCodeLocked(req.PreferredCode)
+	var duelState *protocol.DuelState
+	if req.AstroDxDuel {
+		duelState = newDefaultDuelState()
+	}
 	r := &room{
-		id:         "rm_" + randomHex(6),
-		code:       code,
-		name:       strings.TrimSpace(req.RoomName),
-		password:   req.Password,
-		hostPeerID: p.id,
-		members:    map[string]*peerConn{p.id: p},
-		joinedAt:   map[string]int64{p.id: time.Now().UnixMilli()},
-		streams:    make(map[string]*activeStream),
+		id:          "rm_" + randomHex(6),
+		code:        code,
+		name:        strings.TrimSpace(req.RoomName),
+		password:    req.Password,
+		hostPeerID:  p.id,
+		astrodxDuel: req.AstroDxDuel,
+		members:     map[string]*peerConn{p.id: p},
+		joinedAt:    map[string]int64{p.id: time.Now().UnixMilli()},
+		streams:     make(map[string]*activeStream),
+		duel:        duelState,
 	}
 	p.displayName = strings.TrimSpace(req.DisplayName)
 	p.platform = req.Platform
@@ -444,15 +498,21 @@ func (h *Hub) handleRoomJoinOrCreate(p *peerConn, reqID string, raw json.RawMess
 	r, ok := h.rooms[code]
 	var others []*peerConn
 	if !ok {
+		var duelState *protocol.DuelState
+		if req.AstroDxDuel {
+			duelState = newDefaultDuelState()
+		}
 		r = &room{
-			id:         "rm_" + randomHex(6),
-			code:       code,
-			name:       "KOA 3rd 比赛房 " + code,
-			password:   req.Password,
-			hostPeerID: p.id,
-			members:    map[string]*peerConn{p.id: p},
-			joinedAt:   map[string]int64{p.id: time.Now().UnixMilli()},
-			streams:    make(map[string]*activeStream),
+			id:          "rm_" + randomHex(6),
+			code:        code,
+			name:        "KOA 3rd 比赛房 " + code,
+			password:    req.Password,
+			hostPeerID:  p.id,
+			astrodxDuel: req.AstroDxDuel,
+			members:     map[string]*peerConn{p.id: p},
+			joinedAt:    map[string]int64{p.id: time.Now().UnixMilli()},
+			streams:     make(map[string]*activeStream),
+			duel:        duelState,
 		}
 		h.rooms[code] = r
 		log.Printf("[hub] room auto-created via join_or_create: code=%s host=%s (%s)", code, req.DisplayName, req.Platform)
@@ -570,6 +630,13 @@ func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage)
 	sfuStream.SetAudioReadyCallback(func(mime string) {
 		h.updateStreamAudio(roomCode, streamID, mime)
 	})
+	// Pre-arm zero-copy compressed delay ring buffer for AstroDX Duel rooms so auto-sync works instantaneously.
+	h.mu.RLock()
+	isDuelRoom := r != nil && r.astrodxDuel
+	h.mu.RUnlock()
+	if isDuelRoom {
+		sfuStream.EnableSyncBuffering()
+	}
 
 	if mode == "native_ingest" {
 		ingestToken = randomHex(16)
@@ -695,7 +762,7 @@ func (h *Hub) handleStreamSubscribe(p *peerConn, reqID string, raw json.RawMessa
 		return
 	}
 
-	offerSDP, err := h.sfu.CreateSubscriberOffer(req.StreamID, p.id, func(cand protocol.ICECandidateInit) {
+	offerSDP, err := h.sfu.CreateSubscriberOfferWithSync(req.StreamID, p.id, req.Synced, func(cand protocol.ICECandidateInit) {
 		p.sendJSON("webrtc.ice", "", protocol.WebRTCICEPayload{
 			Role:      "subscribe",
 			StreamID:  req.StreamID,
@@ -733,6 +800,214 @@ func (h *Hub) handleKeyframe(_ *peerConn, raw json.RawMessage) {
 	}
 	if st, ok := h.sfu.GetStream(req.StreamID); ok {
 		st.RequestKeyframe()
+	}
+}
+
+func (h *Hub) handleStreamSyncSet(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.StreamSyncDelaysRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "bad_payload", Message: "Invalid stream.sync.set payload"})
+		return
+	}
+
+	h.mu.Lock()
+	r, ok := h.rooms[p.roomCode]
+	if !ok {
+		h.mu.Unlock()
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "not_in_room", Message: "请先加入房间"})
+		return
+	}
+	applied := make(map[string]int, len(req.DelaysMs))
+	for sid, ms := range req.DelaysMs {
+		st, exists := r.streams[sid]
+		if !exists {
+			continue
+		}
+		clamped, err := h.sfu.SetStreamSyncDelay(sid, ms)
+		if err != nil {
+			continue
+		}
+		st.info.SyncDelayMs = clamped
+		applied[sid] = clamped
+		if r.duel != nil {
+			if r.duel.StreamDelaysMs == nil {
+				r.duel.StreamDelaysMs = make(map[string]int)
+			}
+			r.duel.StreamDelaysMs[sid] = clamped
+			r.duel.UpdatedAtMs = time.Now().UnixMilli()
+		}
+	}
+	snap := r.snapshot()
+	var duelSnap *protocol.DuelState
+	if r.duel != nil {
+		duelSnap = cloneDuelState(r.duel)
+	}
+	members := snapshotPeers(r)
+	h.mu.Unlock()
+
+	if reqID != "" {
+		p.sendJSON("stream.sync.ack", reqID, map[string]any{"delaysMs": applied})
+	}
+	for _, m := range members {
+		m.sendJSON("room.state", "", snap)
+		if duelSnap != nil {
+			m.sendJSON("duel.state", "", duelSnap)
+		}
+	}
+	log.Printf("[hub] stream sync delays updated in room %s: %v", snap.RoomCode, applied)
+}
+
+func (h *Hub) handleDuelUpdate(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.DuelUpdateRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "bad_payload", Message: "Invalid duel.update payload"})
+		return
+	}
+
+	h.mu.Lock()
+	r, ok := h.rooms[p.roomCode]
+	if !ok {
+		h.mu.Unlock()
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "not_in_room", Message: "请先加入房间"})
+		return
+	}
+	if r.duel == nil {
+		r.duel = newDefaultDuelState()
+	}
+	d := r.duel
+	now := time.Now().UnixMilli()
+
+	if req.Phase != nil {
+		ph := strings.ToUpper(strings.TrimSpace(*req.Phase))
+		if ph == "GAMEPLAY" || ph == "RESULTS" {
+			d.Phase = ph
+		}
+	}
+	if req.ClearSong {
+		d.Song = nil
+	} else if req.Song != nil {
+		s := *req.Song
+		if s.UpdatedAtMs == 0 {
+			s.UpdatedAtMs = now
+		}
+		d.Song = &s
+	}
+	if req.LivePlayers != nil {
+		if d.LivePlayers == nil {
+			d.LivePlayers = make(map[string]protocol.DuelPlayerLive)
+		}
+		for sid, lp := range req.LivePlayers {
+			if lp.StreamID == "" {
+				lp.StreamID = sid
+			}
+			if lp.UpdatedAtMs == 0 {
+				lp.UpdatedAtMs = now
+			}
+			d.LivePlayers[sid] = lp
+		}
+	}
+	if req.Results != nil {
+		if d.Results == nil {
+			d.Results = make(map[string]protocol.DuelPlayerResult)
+		}
+		for sid, res := range req.Results {
+			if res.StreamID == "" {
+				res.StreamID = sid
+			}
+			if res.UpdatedAtMs == 0 {
+				res.UpdatedAtMs = now
+			}
+			d.Results[sid] = res
+		}
+	}
+	if req.SyncEnabled != nil {
+		d.SyncEnabled = *req.SyncEnabled
+	}
+	if req.AudioFocusID != nil {
+		d.AudioFocusID = *req.AudioFocusID
+	}
+	if req.AudioMode != nil {
+		mode := strings.ToUpper(strings.TrimSpace(*req.AudioMode))
+		if mode == "SINGLE_FOCUS" || mode == "MIX_SYNC" {
+			d.AudioMode = mode
+		}
+	}
+	if req.HostRendererOn != nil {
+		d.HostRendererOn = *req.HostRendererOn
+	}
+	delaysChanged := false
+	if req.StreamDelaysMs != nil {
+		if d.StreamDelaysMs == nil {
+			d.StreamDelaysMs = make(map[string]int)
+		}
+		for sid, ms := range req.StreamDelaysMs {
+			if st, exists := r.streams[sid]; exists {
+				if clamped, err := h.sfu.SetStreamSyncDelay(sid, ms); err == nil {
+					st.info.SyncDelayMs = clamped
+					d.StreamDelaysMs[sid] = clamped
+					delaysChanged = true
+				}
+			}
+		}
+	}
+	d.UpdatedAtMs = now
+	duelSnap := cloneDuelState(d)
+	var roomSnap protocol.RoomSnapshot
+	if delaysChanged {
+		roomSnap = r.snapshot()
+	}
+	members := snapshotPeers(r)
+	h.mu.Unlock()
+
+	if reqID != "" {
+		p.sendJSON("duel.state", reqID, duelSnap)
+	}
+	for _, m := range members {
+		m.sendJSON("duel.state", "", duelSnap)
+		if delaysChanged {
+			m.sendJSON("room.state", "", roomSnap)
+		}
+	}
+}
+
+func (h *Hub) handleDuelReset(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.DuelResetRequest
+	_ = json.Unmarshal(raw, &req)
+
+	h.mu.Lock()
+	r, ok := h.rooms[p.roomCode]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	if r.duel == nil {
+		r.duel = newDefaultDuelState()
+	}
+	r.duel.RoundNumber++
+	r.duel.Phase = "GAMEPLAY"
+	r.duel.LivePlayers = make(map[string]protocol.DuelPlayerLive)
+	r.duel.Results = make(map[string]protocol.DuelPlayerResult)
+	r.duel.StreamDelaysMs = make(map[string]int)
+	if req.ClearSong {
+		r.duel.Song = nil
+	}
+	r.duel.UpdatedAtMs = time.Now().UnixMilli()
+
+	for sid, st := range r.streams {
+		_, _ = h.sfu.SetStreamSyncDelay(sid, 0)
+		st.info.SyncDelayMs = 0
+	}
+	duelSnap := cloneDuelState(r.duel)
+	roomSnap := r.snapshot()
+	members := snapshotPeers(r)
+	h.mu.Unlock()
+
+	if reqID != "" {
+		p.sendJSON("duel.state", reqID, duelSnap)
+	}
+	for _, m := range members {
+		m.sendJSON("duel.state", "", duelSnap)
+		m.sendJSON("room.state", "", roomSnap)
 	}
 }
 

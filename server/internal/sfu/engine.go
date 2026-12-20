@@ -122,6 +122,18 @@ type Stream struct {
 	lastREMB       time.Time
 	cachedConfig   []byte // cached Annex-B SPS/PPS for native_ingest
 	cachedKeyframe []byte // cached latest SPS+PPS+IDR for instant first frame on static screens
+
+	// Synchronized delay playback support (for AstroDX Duel & KOA 3rd multi-POV gameplay sync)
+	syncEnabled     bool
+	syncDelay       time.Duration
+	videoCodecCap   webrtc.RTPCodecCapability
+	audioCodecCap   webrtc.RTPCodecCapability
+	syncRtpTrack    *webrtc.TrackLocalStaticRTP
+	syncAudioTrack  *webrtc.TrackLocalStaticRTP
+	syncSampleTrack *webrtc.TrackLocalStaticSample
+	videoPacer      *delayedRTPPacer
+	audioPacer      *delayedRTPPacer
+	samplePacer     *delayedSamplePacer
 }
 
 type subscriberSession struct {
@@ -223,6 +235,153 @@ func (s *Stream) localAudioTrack() webrtc.TrackLocal {
 	return s.audioRtpTrack
 }
 
+// EnableSyncBuffering activates the keyframe-safe compressed RTP/Sample delay buffer on this stream.
+func (s *Stream) EnableSyncBuffering() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.syncEnabled = true
+	s.ensureSyncTracksLocked()
+}
+
+func (s *Stream) ensureSyncTracksLocked() {
+	if s.closed {
+		return
+	}
+	if s.sampleTrack != nil && s.syncSampleTrack == nil {
+		t, err := webrtc.NewTrackLocalStaticSample(
+			webrtc.RTPCodecCapability{
+				MimeType:  webrtc.MimeTypeH264,
+				ClockRate: 90000,
+			},
+			"sync-video-"+s.ID,
+			"astracast-sync-"+s.ID,
+		)
+		if err == nil {
+			s.syncSampleTrack = t
+			s.samplePacer = newDelayedSamplePacer(s.ID, t, s.RequestKeyframe, s.syncDelay)
+		}
+	}
+	if s.rtpTrack != nil && s.syncRtpTrack == nil && s.videoCodecCap.MimeType != "" {
+		t, err := webrtc.NewTrackLocalStaticRTP(
+			s.videoCodecCap,
+			"sync-video-"+s.ID,
+			"astracast-sync-"+s.ID,
+		)
+		if err == nil {
+			s.syncRtpTrack = t
+			s.videoPacer = newDelayedRTPPacer(s.ID, s.videoCodecCap.MimeType, true, s.videoCodecCap.ClockRate, t, s.RequestKeyframe, s.syncDelay)
+		}
+	}
+	if s.audioRtpTrack != nil && s.syncAudioTrack == nil && s.audioCodecCap.MimeType != "" {
+		t, err := webrtc.NewTrackLocalStaticRTP(
+			s.audioCodecCap,
+			"sync-audio-"+s.ID,
+			"astracast-sync-"+s.ID,
+		)
+		if err == nil {
+			s.syncAudioTrack = t
+			s.audioPacer = newDelayedRTPPacer(s.ID, s.audioCodecCap.MimeType, false, s.audioCodecCap.ClockRate, t, nil, s.syncDelay)
+		}
+	}
+}
+
+func (s *Stream) localSyncTrack() webrtc.TrackLocal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncEnabled = true
+	s.ensureSyncTracksLocked()
+	if s.syncSampleTrack != nil {
+		return s.syncSampleTrack
+	}
+	if s.syncRtpTrack != nil {
+		return s.syncRtpTrack
+	}
+	// Fallback to direct track if codec cap not yet populated
+	if s.sampleTrack != nil {
+		return s.sampleTrack
+	}
+	if s.rtpTrack != nil {
+		return s.rtpTrack
+	}
+	return nil
+}
+
+func (s *Stream) localSyncAudioTrack() webrtc.TrackLocal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syncEnabled = true
+	s.ensureSyncTracksLocked()
+	if s.syncAudioTrack != nil {
+		return s.syncAudioTrack
+	}
+	if s.audioRtpTrack != nil {
+		return s.audioRtpTrack
+	}
+	return nil
+}
+
+func (s *Stream) getVideoPacer() *delayedRTPPacer {
+	s.mu.RLock()
+	p := s.videoPacer
+	s.mu.RUnlock()
+	return p
+}
+
+func (s *Stream) getAudioPacer() *delayedRTPPacer {
+	s.mu.RLock()
+	p := s.audioPacer
+	s.mu.RUnlock()
+	return p
+}
+
+// SetSyncDelay dynamically adjusts the synchronized video+audio delay (0..12000ms) for this stream.
+func (s *Stream) SetSyncDelay(delayMs int) int {
+	d := clampDelay(time.Duration(delayMs) * time.Millisecond)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0
+	}
+	s.syncEnabled = true
+	s.syncDelay = d
+	s.ensureSyncTracksLocked()
+	vp := s.videoPacer
+	ap := s.audioPacer
+	sp := s.samplePacer
+	s.mu.Unlock()
+
+	if vp != nil {
+		vp.SetDelay(d)
+	}
+	if ap != nil {
+		ap.SetDelay(d)
+	}
+	if sp != nil {
+		sp.SetDelay(d)
+	}
+	return int(d / time.Millisecond)
+}
+
+// SyncDelayMs returns the active synchronized playback delay in milliseconds.
+func (s *Stream) SyncDelayMs() int {
+	s.mu.RLock()
+	d := s.syncDelay
+	s.mu.RUnlock()
+	return int(d / time.Millisecond)
+}
+
+// SetStreamSyncDelay adjusts the synchronized playback delay for a stream by ID.
+func (e *Engine) SetStreamSyncDelay(streamID string, delayMs int) (int, error) {
+	s, ok := e.GetStream(streamID)
+	if !ok {
+		return 0, fmt.Errorf("stream %s not found", streamID)
+	}
+	return s.SetSyncDelay(delayMs), nil
+}
+
 func (s *Stream) expectsAudio() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -271,8 +430,12 @@ func (s *Stream) WriteNativeFrame(frame ingest.EncodedFrame) {
 		s.cachedKeyframe = append(s.cachedKeyframe[:0], data...)
 	}
 	track := s.sampleTrack
+	sp := s.samplePacer
 	s.mu.Unlock()
 
+	if sp != nil {
+		sp.Push(data, frame)
+	}
 	if err := track.WriteSample(media.Sample{
 		Data:     data,
 		Duration: frame.Duration,
@@ -292,12 +455,16 @@ func (s *Stream) ReplayCachedKeyframe() {
 	kf := make([]byte, len(s.cachedKeyframe))
 	copy(kf, s.cachedKeyframe)
 	track := s.sampleTrack
+	sp := s.samplePacer
 	s.mu.RUnlock()
 
 	_ = track.WriteSample(media.Sample{
 		Data:     kf,
 		Duration: time.Second / 30,
 	})
+	if sp != nil {
+		sp.ReplayLastKeyframe()
+	}
 }
 
 // HandlePublisherOffer establishes the WebRTC ingestion PeerConnection for a WebRTC publisher (Android / iOS / Windows).
@@ -363,8 +530,12 @@ func (e *Engine) HandlePublisherOffer(
 			}
 
 			s.mu.Lock()
+			s.audioCodecCap = codecCap
 			s.audioRtpTrack = localAudio
 			s.expectAudio = true
+			if s.syncEnabled {
+				s.ensureSyncTracksLocked()
+			}
 			s.markAudioReadyLocked()
 			onAudio := s.OnAudioReady
 			s.mu.Unlock()
@@ -381,6 +552,9 @@ func (e *Engine) HandlePublisherOffer(
 						log.Printf("[sfu] stream %s publisher audio read ended: %v", s.ID, readErr)
 					}
 					return
+				}
+				if ap := s.getAudioPacer(); ap != nil {
+					ap.Push(rtpBuf[:n])
 				}
 				if _, writeErr := localAudio.Write(rtpBuf[:n]); writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
 					log.Printf("[sfu] stream %s write audio rtp error: %v", s.ID, writeErr)
@@ -405,8 +579,12 @@ func (e *Engine) HandlePublisherOffer(
 		}
 
 		s.mu.Lock()
+		s.videoCodecCap = codecCap
 		s.rtpTrack = localTrack
 		s.pubSSRC = remote.SSRC()
+		if s.syncEnabled {
+			s.ensureSyncTracksLocked()
+		}
 		s.markTrackReadyLocked()
 		s.mu.Unlock()
 
@@ -419,6 +597,9 @@ func (e *Engine) HandlePublisherOffer(
 					log.Printf("[sfu] stream %s publisher read ended: %v", s.ID, readErr)
 				}
 				return
+			}
+			if vp := s.getVideoPacer(); vp != nil {
+				vp.Push(rtpBuf[:n])
 			}
 			if _, writeErr := localTrack.Write(rtpBuf[:n]); writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
 				log.Printf("[sfu] stream %s write rtp error: %v", s.ID, writeErr)
@@ -472,10 +653,21 @@ func (e *Engine) AddPublisherICE(streamID string, cand protocol.ICECandidateInit
 	})
 }
 
-// CreateSubscriberOffer creates an outbound WebRTC PeerConnection for a viewer and returns an SDP Offer.
+// CreateSubscriberOffer creates an outbound WebRTC PeerConnection for a viewer (zero-delay direct feed).
 func (e *Engine) CreateSubscriberOffer(
 	streamID string,
 	viewerPeerID string,
+	onICECandidate func(protocol.ICECandidateInit),
+) (string, error) {
+	return e.CreateSubscriberOfferWithSync(streamID, viewerPeerID, false, onICECandidate)
+}
+
+// CreateSubscriberOfferWithSync creates an outbound WebRTC PeerConnection for a viewer.
+// When synced=true, the viewer receives the stream's SFU synchronized delay-buffered video+audio tracks.
+func (e *Engine) CreateSubscriberOfferWithSync(
+	streamID string,
+	viewerPeerID string,
+	synced bool,
 	onICECandidate func(protocol.ICECandidateInit),
 ) (string, error) {
 	s, ok := e.GetStream(streamID)
@@ -490,7 +682,12 @@ func (e *Engine) CreateSubscriberOffer(
 		return "", errors.New("timed out waiting for publisher video track")
 	}
 
-	track := s.localTrack()
+	var track webrtc.TrackLocal
+	if synced {
+		track = s.localSyncTrack()
+	} else {
+		track = s.localTrack()
+	}
 	if track == nil {
 		return "", errors.New("stream has no active video track")
 	}
@@ -502,7 +699,12 @@ func (e *Engine) CreateSubscriberOffer(
 		case <-time.After(waitAudioTrackTimeout):
 		}
 	}
-	audioTrack := s.localAudioTrack()
+	var audioTrack webrtc.TrackLocal
+	if synced {
+		audioTrack = s.localSyncAudioTrack()
+	} else {
+		audioTrack = s.localAudioTrack()
+	}
 
 	pc, err := e.api.NewPeerConnection(webrtc.Configuration{
 		ICEServers: e.iceCfgs,
@@ -750,6 +952,12 @@ func (s *Stream) Close() {
 	s.markAudioReadyLocked()
 	pubPC := s.pubPC
 	s.pubPC = nil
+	vp := s.videoPacer
+	ap := s.audioPacer
+	sp := s.samplePacer
+	s.videoPacer = nil
+	s.audioPacer = nil
+	s.samplePacer = nil
 	subs := make([]*subscriberSession, 0, len(s.subscribers))
 	for k, v := range s.subscribers {
 		subs = append(subs, v)
@@ -757,6 +965,15 @@ func (s *Stream) Close() {
 	}
 	s.mu.Unlock()
 
+	if vp != nil {
+		vp.Close()
+	}
+	if ap != nil {
+		ap.Close()
+	}
+	if sp != nil {
+		sp.Close()
+	}
 	if pubPC != nil {
 		_ = pubPC.Close()
 	}

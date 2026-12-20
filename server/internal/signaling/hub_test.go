@@ -367,3 +367,132 @@ func TestRoomChatAndHistorySync(t *testing.T) {
 		t.Fatalf("expected chatHistory with 1 message, got %+v", snap.ChatHistory)
 	}
 }
+
+func TestAstroDxDuelRoomStateAndSyncDelay(t *testing.T) {
+	sfuEngine, err := sfu.NewEngine(sfu.Config{})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	hub := NewHub(HubConfig{ServerMode: "host", Port: 7788}, sfuEngine, nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", hub.HandleWS)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	// 1. Host creates an AstroDX Duel Room
+	hostWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostWS.Close()
+	_ = waitForType(t, hostWS, "welcome")
+	sendEnvelope(t, hostWS, "room.create", "d1", protocol.RoomCreateRequest{
+		RoomName:    "AstroDX 1v1 对决房",
+		DisplayName: "AllenHost",
+		Platform:    "windows",
+		AstroDxDuel: true,
+	})
+	var snap protocol.RoomSnapshot
+	if err := json.Unmarshal(waitForType(t, hostWS, "room.state").Payload, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if !snap.AstroDxDuel || snap.DuelState == nil || snap.DuelState.Phase != "GAMEPLAY" {
+		t.Fatalf("expected AstroDX Duel room initialized, got %+v", snap)
+	}
+
+	// 2. Host publishes a stream and sets a 650ms SFU sync delay
+	sendEnvelope(t, hostWS, "stream.publish.start", "p1", protocol.PublishStartRequest{
+		Title: "AstroDX iPad",
+		Mode:  "webrtc",
+		Codec: "H264",
+	})
+	var pubReady protocol.PublishReadyPayload
+	if err := json.Unmarshal(waitForType(t, hostWS, "stream.publish.ready").Payload, &pubReady); err != nil {
+		t.Fatal(err)
+	}
+	_ = waitForType(t, hostWS, "room.state")
+
+	sendEnvelope(t, hostWS, "stream.sync.set", "sy1", protocol.StreamSyncDelaysRequest{
+		DelaysMs: map[string]int{pubReady.Stream.StreamID: 650},
+	})
+	ackEnv := waitForType(t, hostWS, "stream.sync.ack")
+	if !strings.Contains(string(ackEnv.Payload), "650") {
+		t.Fatalf("expected 650ms ack, got %s", string(ackEnv.Payload))
+	}
+	if st, ok := sfuEngine.GetStream(pubReady.Stream.StreamID); !ok || st.SyncDelayMs() != 650 {
+		t.Fatalf("expected SFU stream delay 650ms, got ok=%v delay=%d", ok, st.SyncDelayMs())
+	}
+
+	// 3. Push detected song + final settlement results & switch to RESULTS phase
+	resultsPhase := "RESULTS"
+	sendEnvelope(t, hostWS, "duel.update", "u1", protocol.DuelUpdateRequest{
+		Phase: &resultsPhase,
+		Song: &protocol.DuelSongInfo{
+			ChartID:    "DX_11741",
+			ChartType:  "DX",
+			Title:      "Cryptarithm",
+			Artist:     "削除",
+			Difficulty: "Master",
+			Level:      "14.6",
+			Charter:    "Safazhel",
+		},
+		Results: map[string]protocol.DuelPlayerResult{
+			pubReady.Stream.StreamID: {
+				StreamID:    pubReady.Stream.StreamID,
+				PlayerName:  "Accerify",
+				Achievement: 99.3735,
+				Rank:        "SS",
+				Critical:    679,
+				Perfect:     252,
+				Great:       23,
+				Good:        3,
+				Miss:        4,
+				Early:       169,
+				Late:        104,
+				DxScore:     2564,
+				ComboBadge:  "CLEAR",
+			},
+		},
+	})
+	_ = waitForType(t, hostWS, "duel.state")
+
+	// 4. Late-joining spectator immediately gets full DuelState (Song + Results + SyncDelay)
+	specWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer specWS.Close()
+	_ = waitForType(t, specWS, "welcome")
+	sendEnvelope(t, specWS, "room.join", "j1", protocol.RoomJoinRequest{
+		RoomCode:    snap.RoomCode,
+		DisplayName: "Spectator1",
+		Platform:    "android",
+	})
+	var specSnap protocol.RoomSnapshot
+	if err := json.Unmarshal(waitForType(t, specWS, "room.state").Payload, &specSnap); err != nil {
+		t.Fatal(err)
+	}
+	if !specSnap.AstroDxDuel || specSnap.DuelState == nil || specSnap.DuelState.Phase != "RESULTS" {
+		t.Fatalf("expected RESULTS phase on late join, got %+v", specSnap.DuelState)
+	}
+	if specSnap.DuelState.Song == nil || specSnap.DuelState.Song.Title != "Cryptarithm" {
+		t.Fatalf("expected Cryptarithm song on late join, got %+v", specSnap.DuelState.Song)
+	}
+	if res, ok := specSnap.DuelState.Results[pubReady.Stream.StreamID]; !ok || res.DxScore != 2564 || res.Critical != 679 {
+		t.Fatalf("expected Accerify result with DX 2564 / Critical 679, got %+v", specSnap.DuelState.Results)
+	}
+
+	// 5. Reset round -> Round #2, GAMEPLAY, SFU delay reset to 0ms
+	sendEnvelope(t, hostWS, "duel.reset", "rst1", protocol.DuelResetRequest{ClearSong: false})
+	var rstDuel protocol.DuelState
+	if err := json.Unmarshal(waitForType(t, specWS, "duel.state").Payload, &rstDuel); err != nil {
+		t.Fatal(err)
+	}
+	if rstDuel.RoundNumber != 2 || rstDuel.Phase != "GAMEPLAY" || len(rstDuel.Results) != 0 {
+		t.Fatalf("unexpected reset duel state: %+v", rstDuel)
+	}
+	if st, ok := sfuEngine.GetStream(pubReady.Stream.StreamID); !ok || st.SyncDelayMs() != 0 {
+		t.Fatalf("expected SFU stream delay reset to 0ms, got %d", st.SyncDelayMs())
+	}
+}

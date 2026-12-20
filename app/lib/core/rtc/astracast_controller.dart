@@ -21,6 +21,18 @@ enum AstraConnectionState {
   inRoom,
 }
 
+class DuelSpectatorSlot {
+  DuelSpectatorSlot({
+    required this.streamId,
+    required this.renderer,
+  });
+
+  final String streamId;
+  final RTCVideoRenderer renderer;
+  RTCPeerConnection? pc;
+  bool connected = false;
+}
+
 class AstraCastController extends ChangeNotifier {
   AstraCastController({
     this.enableLanRadar = true,
@@ -87,6 +99,12 @@ class AstraCastController extends ChangeNotifier {
   int _prevSubBytes = 0;
   int _prevSubStatsTs = 0;
 
+  // AstroDX Duel Multi-Stream Spectator State
+  bool isDuelSpectating = false;
+  DuelState duelState = const DuelState();
+  final Map<String, DuelSpectatorSlot> duelSpectators = {};
+  String _activeRoomPassword = '';
+
   bool _initialized = false;
   bool _renderersReady = false;
   bool _disposed = false;
@@ -97,8 +115,54 @@ class AstraCastController extends ChangeNotifier {
       Platform.isWindows &&
       _winCapture.isAvailable &&
       (isConnectedToLocalHost || _hostManager.resolveCoreBinaryPath() != null);
-  bool get shouldPauseShader => ecoShaderMode && (watchingStream != null || isPublishing);
+  bool get shouldPauseShader =>
+      ecoShaderMode && (watchingStream != null || isPublishing || isDuelSpectating);
   int get signalingRttMs => _signaling.rttMs;
+  bool get isAstroDxDuelRoom => currentRoom?.astrodxDuel ?? false;
+
+  /// Base HTTP origin of the active AstraCast server (local host or cloud relay).
+  String get serverHttpBase {
+    final host = isConnectedToLocalHost ? '127.0.0.1:$hostPort' : connectedServerAddress;
+    final clean = host.trim();
+    if (clean.isEmpty) return '';
+    if (clean.startsWith('http://') || clean.startsWith('https://')) {
+      return clean.endsWith('/') ? clean.substring(0, clean.length - 1) : clean;
+    }
+    return 'http://$clean';
+  }
+
+  /// Resolves relative `/api/duel/cover/...` paths from the server into loadable HTTP URLs.
+  String resolveDuelCoverUrl(String rawUrl) {
+    final u = rawUrl.trim();
+    if (u.isEmpty) return '';
+    if (u.startsWith('http://') || u.startsWith('https://') || u.startsWith('data:')) {
+      return u;
+    }
+    final base = serverHttpBase;
+    if (base.isEmpty) return u;
+    return u.startsWith('/') ? '$base$u' : '$base/$u';
+  }
+
+  /// Builds the host/server-rendered 1080p60 AstroDX Duel stage URL (for AI recognition or OBS).
+  String duelWebStageUrl({bool obs = false, bool useShareableHost = false}) {
+    final code = currentRoom?.roomCode ?? '';
+    if (code.isEmpty) return '';
+    final rawHost = useShareableHost ? shareableServerHost : (isConnectedToLocalHost ? '127.0.0.1:$hostPort' : connectedServerAddress);
+    if (rawHost.isEmpty) return '';
+    final base = (rawHost.startsWith('http://') || rawHost.startsWith('https://'))
+        ? rawHost
+        : 'http://$rawHost';
+    final params = <String, String>{
+      'room': code,
+      'mode': obs ? 'obs' : 'director',
+      'role': obs ? 'viewer' : 'host',
+    };
+    if (_activeRoomPassword.isNotEmpty) {
+      params['pass'] = _activeRoomPassword;
+    }
+    final q = Uri(queryParameters: params).query;
+    return '$base/duel?$q';
+  }
 
   bool get isConnectedToLocalHost {
     if (_hostManager.isRunning) return true;
@@ -273,6 +337,7 @@ class AstraCastController extends ChangeNotifier {
   Future<void> createLocalHostRoom({
     required String roomName,
     String password = '',
+    bool astrodxDuel = false,
   }) async {
     lastError = null;
     statusNotice = '正在点燃本地星域主机引擎...';
@@ -285,6 +350,7 @@ class AstraCastController extends ChangeNotifier {
         serverAddress: '127.0.0.1:$boundPort',
         roomName: roomName,
         password: password,
+        astrodxDuel: astrodxDuel,
       );
     } catch (e) {
       await _hostManager.stopHost();
@@ -300,6 +366,7 @@ class AstraCastController extends ChangeNotifier {
     required String serverAddress,
     required String roomName,
     String password = '',
+    bool astrodxDuel = false,
   }) async {
     lastError = null;
     statusNotice = '正在连接星域中继服务器...';
@@ -312,6 +379,7 @@ class AstraCastController extends ChangeNotifier {
         serverAddress: serverAddress,
         roomName: roomName,
         password: password,
+        astrodxDuel: astrodxDuel,
       );
     } catch (e) {
       connectionState = AstraConnectionState.disconnected;
@@ -325,6 +393,7 @@ class AstraCastController extends ChangeNotifier {
     required String serverAddress,
     required String roomName,
     required String password,
+    bool astrodxDuel = false,
   }) async {
     final welcome = await _signaling.connect(serverAddress);
     _applyWelcome(serverAddress, welcome.payload);
@@ -334,10 +403,13 @@ class AstraCastController extends ChangeNotifier {
       'displayName': displayName,
       'platform': currentPlatformTag,
       'password': password,
+      'astrodxDuel': astrodxDuel,
     });
 
+    _activeRoomPassword = password;
     if (resp.payload is Map<String, dynamic>) {
       currentRoom = RoomSnapshot.fromJson(resp.payload as Map<String, dynamic>);
+      duelState = currentRoom!.duelState ?? const DuelState();
     }
     connectionState = AstraConnectionState.inRoom;
     statusNotice = null;
@@ -366,8 +438,10 @@ class AstraCastController extends ChangeNotifier {
         'password': password,
       });
 
+      _activeRoomPassword = password;
       if (resp.payload is Map<String, dynamic>) {
         currentRoom = RoomSnapshot.fromJson(resp.payload as Map<String, dynamic>);
+        duelState = currentRoom!.duelState ?? const DuelState();
         chatMessages = List<RoomChatMessage>.from(currentRoom!.chatHistory);
         unreadChatCount = 0;
       }
@@ -402,6 +476,7 @@ class AstraCastController extends ChangeNotifier {
   Future<void> leaveRoom() async {
     await stopScreenShare();
     await stopWatching();
+    await exitDuelSpectatorMode();
     if (_signaling.isConnected) {
       _signaling.send('room.leave');
     }
@@ -410,6 +485,8 @@ class AstraCastController extends ChangeNotifier {
       await _hostManager.stopHost();
     }
     currentRoom = null;
+    duelState = const DuelState();
+    _activeRoomPassword = '';
     chatMessages = const [];
     unreadChatCount = 0;
     connectionState = AstraConnectionState.disconnected;
@@ -1041,6 +1118,125 @@ class AstraCastController extends ChangeNotifier {
   }
 
   // ===========================================================================
+  // AstroDX Duel Multi-Stream Synchronized Spectator Mode ([观战模式])
+  // ===========================================================================
+
+  Future<void> enterDuelSpectatorMode() async {
+    if (currentRoom == null) return;
+    await stopWatching();
+    isDuelSpectating = true;
+    notifyListeners();
+    await _syncDuelSpectatorSubscriptions();
+  }
+
+  Future<void> exitDuelSpectatorMode() async {
+    if (!isDuelSpectating && duelSpectators.isEmpty) return;
+    isDuelSpectating = false;
+    final ids = duelSpectators.keys.toList();
+    for (final sid in ids) {
+      await _removeDuelSpectatorSlot(sid);
+    }
+    notifyListeners();
+  }
+
+  Future<void> _syncDuelSpectatorSubscriptions() async {
+    if (!isDuelSpectating || currentRoom == null) return;
+    final activeIds = currentRoom!.streams.map((s) => s.streamId).toSet();
+
+    // Unsubscribe removed streams
+    for (final sid in duelSpectators.keys.toList()) {
+      if (!activeIds.contains(sid)) {
+        await _removeDuelSpectatorSlot(sid);
+      }
+    }
+
+    // Subscribe to all live streams with `synced: true` so SFU delivers synchronized video+audio!
+    for (final st in currentRoom!.streams) {
+      if (duelSpectators.containsKey(st.streamId)) continue;
+      final renderer = RTCVideoRenderer();
+      try {
+        await renderer.initialize();
+      } catch (_) {}
+      duelSpectators[st.streamId] = DuelSpectatorSlot(
+        streamId: st.streamId,
+        renderer: renderer,
+      );
+      if (_signaling.isConnected) {
+        _signaling.send('stream.subscribe', {
+          'streamId': st.streamId,
+          'synced': true,
+        });
+      }
+    }
+    notifyListeners();
+  }
+
+  Future<void> _removeDuelSpectatorSlot(String streamId) async {
+    final slot = duelSpectators.remove(streamId);
+    if (slot == null) return;
+    if (_signaling.isConnected) {
+      _signaling.send('stream.unsubscribe', {'streamId': streamId});
+    }
+    if (slot.pc != null) {
+      try {
+        await slot.pc!.close();
+      } catch (_) {}
+      slot.pc = null;
+    }
+    try {
+      slot.renderer.srcObject = null;
+      await slot.renderer.dispose();
+    } catch (_) {}
+  }
+
+  void setDuelPhase(String phase) {
+    if (!_signaling.isConnected) return;
+    _signaling.send('duel.update', {'phase': phase.toUpperCase()});
+  }
+
+  void focusDuelAudio(String streamId) {
+    if (!_signaling.isConnected) return;
+    _signaling.send('duel.update', {
+      'audioFocusId': streamId,
+      'audioMode': 'SINGLE_FOCUS',
+    });
+  }
+
+  void nudgeDuelStreamDelay(String streamId, int deltaMs) {
+    if (!_signaling.isConnected) return;
+    final cur = duelState.streamDelaysMs[streamId] ?? 0;
+    final next = (cur + deltaMs).clamp(0, 12000);
+    final updated = Map<String, int>.from(duelState.streamDelaysMs)..[streamId] = next;
+    _signaling.send('stream.sync.set', {'delaysMs': updated});
+  }
+
+  void resetDuelDelays() {
+    if (!_signaling.isConnected || currentRoom == null) return;
+    final zeroed = <String, int>{
+      for (final s in currentRoom!.streams) s.streamId: 0,
+    };
+    _signaling.send('stream.sync.set', {'delaysMs': zeroed});
+  }
+
+  void resetDuelRound({bool clearSong = false}) {
+    if (!_signaling.isConnected) return;
+    _signaling.send('duel.reset', {'clearSong': clearSong});
+  }
+
+  /// Opens the host/server-rendered 1080p60 Duel AI Recognition & Sync stage in system browser (Windows).
+  Future<bool> openHostDuelRendererInBrowser({bool obs = false}) async {
+    final url = duelWebStageUrl(obs: obs);
+    if (url.isEmpty) return false;
+    try {
+      if (Platform.isWindows) {
+        await Process.start('cmd', ['/c', 'start', '', url], runInShell: false);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  // ===========================================================================
   // Signaling Event Handlers
   // ===========================================================================
 
@@ -1051,6 +1247,9 @@ class AstraCastController extends ChangeNotifier {
           final snap = RoomSnapshot.fromJson(msg.payload as Map<String, dynamic>);
           final isNewRoom = currentRoom?.roomCode != snap.roomCode;
           currentRoom = snap;
+          if (snap.duelState != null) {
+            duelState = snap.duelState!;
+          }
           if (isNewRoom || (chatMessages.isEmpty && snap.chatHistory.isNotEmpty)) {
             chatMessages = List<RoomChatMessage>.from(snap.chatHistory);
             if (isNewRoom) unreadChatCount = 0;
@@ -1064,6 +1263,16 @@ class AstraCastController extends ChangeNotifier {
               watchingStream = stillLive.first;
             }
           }
+          if (isDuelSpectating) {
+            await _syncDuelSpectatorSubscriptions();
+          }
+          notifyListeners();
+        }
+        break;
+
+      case 'duel.state':
+        if (msg.payload is Map<String, dynamic>) {
+          duelState = DuelState.fromJson(msg.payload as Map<String, dynamic>);
           notifyListeners();
         }
         break;
@@ -1162,6 +1371,13 @@ class AstraCastController extends ChangeNotifier {
   Future<void> _handleIncomingSubscriberOffer(Map<String, dynamic> map) async {
     final streamId = map['streamId'] as String? ?? '';
     final sdp = map['sdp'] as String? ?? '';
+
+    // Route to multi-stream AstroDX Duel Spectator slot if active!
+    if (isDuelSpectating && duelSpectators.containsKey(streamId)) {
+      await _handleDuelSpectatorOffer(duelSpectators[streamId]!, sdp);
+      return;
+    }
+
     if (watchingStream == null || watchingStream!.streamId != streamId) return;
 
     if (_subPC != null) {
@@ -1235,8 +1451,71 @@ class AstraCastController extends ChangeNotifier {
     });
   }
 
+  Future<void> _handleDuelSpectatorOffer(DuelSpectatorSlot slot, String sdp) async {
+    final streamId = slot.streamId;
+    if (slot.pc != null) {
+      try {
+        await slot.pc!.close();
+      } catch (_) {}
+      slot.pc = null;
+    }
+
+    final pc = await createPeerConnection(_rtcConfig());
+    slot.pc = pc;
+
+    pc.onIceCandidate = (cand) {
+      if (cand.candidate == null) return;
+      _signaling.send('webrtc.ice', {
+        'role': 'subscribe',
+        'streamId': streamId,
+        'candidate': {
+          'candidate': cand.candidate,
+          'sdpMid': cand.sdpMid,
+          'sdpMLineIndex': cand.sdpMLineIndex,
+        },
+      });
+    };
+
+    pc.onTrack = (event) {
+      if (event.track.kind == 'video' && event.streams.isNotEmpty) {
+        slot.renderer.srcObject = event.streams.first;
+        slot.connected = true;
+        notifyListeners();
+      }
+    };
+
+    pc.onAddStream = (stream) {
+      slot.renderer.srcObject = stream;
+      slot.connected = true;
+      notifyListeners();
+    };
+
+    pc.onConnectionState = (state) {
+      if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+        slot.connected = true;
+        _signaling.send('stream.keyframe', {'streamId': streamId});
+        notifyListeners();
+      } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+        slot.connected = false;
+        notifyListeners();
+      }
+    };
+
+    await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+    final answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+
+    _signaling.send('webrtc.answer', {
+      'role': 'subscribe',
+      'streamId': streamId,
+      'type': 'answer',
+      'sdp': answer.sdp ?? '',
+    });
+  }
+
   Future<void> _handleIncomingIce(Map<String, dynamic> map) async {
     final role = map['role'] as String? ?? '';
+    final streamId = map['streamId'] as String? ?? '';
     final candMap = map['candidate'];
     if (candMap is! Map<String, dynamic>) return;
     final candidateStr = candMap['candidate'] as String?;
@@ -1255,8 +1534,13 @@ class AstraCastController extends ChangeNotifier {
         } else if (_pubPC != null) {
           await _pubPC!.addCandidate(candidate);
         }
-      } else if (role == 'subscribe' && _subPC != null) {
-        await _subPC!.addCandidate(candidate);
+      } else if (role == 'subscribe') {
+        if (isDuelSpectating && duelSpectators.containsKey(streamId)) {
+          final spc = duelSpectators[streamId]?.pc;
+          if (spc != null) await spc.addCandidate(candidate);
+        } else if (_subPC != null) {
+          await _subPC!.addCandidate(candidate);
+        }
       }
     } catch (_) {}
   }
@@ -1406,7 +1690,9 @@ class AstraCastController extends ChangeNotifier {
     }
     unawaited(stopScreenShare());
     unawaited(stopWatching());
+    unawaited(exitDuelSpectatorMode());
     currentRoom = null;
+    duelState = const DuelState();
     chatMessages = const [];
     unreadChatCount = 0;
     connectionState = AstraConnectionState.disconnected;
@@ -1431,6 +1717,7 @@ class AstraCastController extends ChangeNotifier {
     unawaited(_lanRadar.dispose());
     unawaited(stopScreenShare());
     unawaited(stopWatching());
+    unawaited(exitDuelSpectatorMode());
     unawaited(_signaling.dispose());
     unawaited(_hostManager.stopHost());
     if (_renderersReady) {

@@ -16,6 +16,7 @@ build/
 
 # Go
 server/bin/
+server/duel-covers/
 *.test
 *.out
 

@@ -9,6 +9,7 @@ import '../../theme/astra_widgets.dart';
 import '../broadcast/source_picker_sheet.dart';
 import '../settings/settings_view.dart';
 import '../viewer/stream_viewer_stage.dart';
+import 'duel_spectator_stage.dart';
 import 'room_chat_panel.dart';
 
 class RoomWorkspaceView extends StatefulWidget {
@@ -198,7 +199,18 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
     final width = MediaQuery.sizeOf(context).width;
     final isWide = width >= 920;
 
-    // On mobile / compact screens, viewing a stream goes full-bleed cinema stage.
+    // On mobile / compact screens, Duel Spectator Mode or single stream goes full-bleed stage.
+    if (!isWide && controller.isDuelSpectating) {
+      return Scaffold(
+        backgroundColor: const Color(0xFF040611),
+        body: SafeArea(
+          child: DuelSpectatorStage(
+            controller: controller,
+            isFullScreenRoute: true,
+          ),
+        ),
+      );
+    }
     if (!isWide && controller.watchingStream != null) {
       return Scaffold(
         backgroundColor: Colors.black,
@@ -238,9 +250,28 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
                   _RailButton(
                     icon: Icons.public_rounded,
                     tooltip: '星轨总览',
-                    active: controller.watchingStream == null,
-                    onTap: () => controller.stopWatching(),
+                    active: controller.watchingStream == null && !controller.isDuelSpectating,
+                    onTap: () {
+                      controller.stopWatching();
+                      controller.exitDuelSpectatorMode();
+                    },
                   ),
+                  if (room.astrodxDuel) ...[
+                    const SizedBox(height: 10),
+                    _RailButton(
+                      icon: Icons.sports_esports_rounded,
+                      tooltip: controller.isDuelSpectating ? '退出 AstroDX 观战模式' : '进入 AstroDX 观战模式',
+                      active: controller.isDuelSpectating,
+                      highlightColor: AstraColors.supernovaGold,
+                      onTap: () {
+                        if (controller.isDuelSpectating) {
+                          controller.exitDuelSpectatorMode();
+                        } else {
+                          controller.enterDuelSpectatorMode();
+                        }
+                      },
+                    ),
+                  ],
                   const SizedBox(height: 10),
                   _RailButton(
                     icon: controller.isPublishing
@@ -318,12 +349,14 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
                     const SizedBox(height: 12),
                   ],
                   Expanded(
-                    child: controller.watchingStream != null
-                        ? StreamViewerStage(
-                            controller: controller,
-                            stream: controller.watchingStream!,
-                          )
-                        : _buildStarfieldRoomStage(context, room),
+                    child: controller.isDuelSpectating
+                        ? DuelSpectatorStage(controller: controller)
+                        : (controller.watchingStream != null
+                            ? StreamViewerStage(
+                                controller: controller,
+                                stream: controller.watchingStream!,
+                              )
+                            : _buildStarfieldRoomStage(context, room)),
                   ),
                 ],
               ),
@@ -436,6 +469,25 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
                     ),
                   ),
                 ),
+                if (room.astrodxDuel) ...[
+                  const SizedBox(width: 10),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: AstraColors.pulsarViolet.withValues(alpha: 0.25),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: AstraColors.pulsarViolet.withValues(alpha: 0.7)),
+                    ),
+                    child: const Text(
+                      '🎮 AstroDX 对决房',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w800,
+                        color: AstraColors.stardustPrimary,
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(width: 10),
                 Text(
                   controller.isEmbeddedHostRunning ? '本地主机 SFU' : '中继 SFU',
@@ -457,6 +509,41 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
               ],
             ),
           ),
+          if (room.astrodxDuel) ...[
+            FilledButton.tonalIcon(
+              onPressed: () {
+                if (controller.isDuelSpectating) {
+                  controller.exitDuelSpectatorMode();
+                } else {
+                  controller.enterDuelSpectatorMode();
+                }
+              },
+              style: FilledButton.styleFrom(
+                backgroundColor: controller.isDuelSpectating
+                    ? AstraColors.supernovaGold.withValues(alpha: 0.28)
+                    : AstraColors.pulsarViolet.withValues(alpha: 0.28),
+                foregroundColor: controller.isDuelSpectating
+                    ? AstraColors.supernovaGold
+                    : AstraColors.starlightCyan,
+                side: BorderSide(
+                  color: controller.isDuelSpectating
+                      ? AstraColors.supernovaGold
+                      : AstraColors.starlightCyan.withValues(alpha: 0.65),
+                ),
+              ),
+              icon: Icon(
+                controller.isDuelSpectating
+                    ? Icons.exit_to_app_rounded
+                    : Icons.sports_esports_rounded,
+                size: 16,
+              ),
+              label: Text(
+                controller.isDuelSpectating ? '退出观战' : '观战模式',
+                style: const TextStyle(fontWeight: FontWeight.w800),
+              ),
+            ),
+            const SizedBox(width: 10),
+          ],
           OutlinedButton.icon(
             onPressed: () => _showInviteDialog(context),
             icon: const Icon(Icons.qr_code_rounded, size: 16),
@@ -897,6 +984,49 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
             child: ListView(
               padding: const EdgeInsets.fromLTRB(14, 6, 14, 96),
               children: [
+                if (room.astrodxDuel) ...[
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    padding: const EdgeInsets.all(14),
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        colors: [
+                          AstraColors.pulsarViolet.withValues(alpha: 0.25),
+                          AstraColors.starlightCyan.withValues(alpha: 0.16),
+                        ],
+                      ),
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: AstraColors.starlightCyan.withValues(alpha: 0.65)),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.sports_esports_rounded, color: AstraColors.supernovaGold, size: 28),
+                        const SizedBox(width: 12),
+                        const Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                'AstroDX 个人对决房',
+                                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w900, color: Colors.white),
+                              ),
+                              Text(
+                                '1v1 / 多人同步观战 · 自动识曲与结算排名',
+                                style: TextStyle(fontSize: 11.5, color: AstraColors.stardustSecondary),
+                              ),
+                            ],
+                          ),
+                        ),
+                        AstraGradientButton(
+                          label: '观战模式',
+                          icon: Icons.live_tv_rounded,
+                          compact: true,
+                          onPressed: () => controller.enterDuelSpectatorMode(),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (room.streams.isNotEmpty) ...[
                   const Text(
                     '正在进行的星穹投映（点击全屏观看）',

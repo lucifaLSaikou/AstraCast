@@ -27,6 +27,7 @@ class _LobbyViewState extends State<LobbyView> {
   final _joinPassCtrl = TextEditingController();
 
   late bool _useLocalHostMode;
+  bool _enableAstroDxDuel = false;
 
   @override
   void initState() {
@@ -64,6 +65,7 @@ class _LobbyViewState extends State<LobbyView> {
       await widget.controller.createLocalHostRoom(
         roomName: _roomNameCtrl.text,
         password: _hostPassCtrl.text,
+        astrodxDuel: _enableAstroDxDuel,
       );
     } else {
       final addr = _relayAddrCtrl.text.trim();
@@ -77,6 +79,7 @@ class _LobbyViewState extends State<LobbyView> {
         serverAddress: addr,
         roomName: _roomNameCtrl.text,
         password: _hostPassCtrl.text,
+        astrodxDuel: _enableAstroDxDuel,
       );
     }
   }
@@ -426,7 +429,70 @@ class _LobbyViewState extends State<LobbyView> {
               prefixIcon: Icon(Icons.lock_outline_rounded, color: AstraColors.stardustMuted),
             ),
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 12),
+
+          // AstroDX Duel Mode Checkbox Card
+          InkWell(
+            onTap: () => setState(() => _enableAstroDxDuel = !_enableAstroDxDuel),
+            borderRadius: BorderRadius.circular(14),
+            child: AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: _enableAstroDxDuel
+                    ? AstraColors.pulsarViolet.withValues(alpha: 0.22)
+                    : const Color(0x66080D20),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: _enableAstroDxDuel
+                      ? AstraColors.starlightCyan.withValues(alpha: 0.78)
+                      : AstraColors.borderSubtle,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Checkbox(
+                    value: _enableAstroDxDuel,
+                    onChanged: (v) => setState(() => _enableAstroDxDuel = v ?? false),
+                    activeColor: AstraColors.starlightCyan,
+                    checkColor: AstraColors.abyssVoid,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  const SizedBox(width: 6),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Icon(Icons.sports_esports_rounded, size: 16, color: AstraColors.starlightCyan),
+                            SizedBox(width: 6),
+                            Text(
+                              'AstroDX 对决房间',
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w800,
+                                color: AstraColors.stardustPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                        SizedBox(height: 2),
+                        Text(
+                          '开启个人 1v1 / 多人观战舞台 · 自动识曲/结算排名 · 音画同步',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: AstraColors.stardustSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
 
           SizedBox(
             width: double.infinity,
@@ -690,6 +756,25 @@ class _LobbyViewState extends State<LobbyView> {
                                         ),
                                       ),
                                     ),
+                                    if (b.astrodxDuel) ...[
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                        decoration: BoxDecoration(
+                                          color: AstraColors.starlightCyan.withValues(alpha: 0.18),
+                                          borderRadius: BorderRadius.circular(6),
+                                          border: Border.all(color: AstraColors.starlightCyan.withValues(alpha: 0.5)),
+                                        ),
+                                        child: const Text(
+                                          'AstroDX 对决',
+                                          style: TextStyle(
+                                            fontSize: 10,
+                                            fontWeight: FontWeight.w800,
+                                            color: AstraColors.starlightCyan,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                     if (b.streamingCount > 0) ...[
                                       const SizedBox(width: 6),
                                       Text(

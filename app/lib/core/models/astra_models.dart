@@ -144,6 +144,7 @@ class StreamInfo {
     required this.codec,
     required this.encoderName,
     required this.mode,
+    this.syncDelayMs = 0,
     required this.viewerCount,
   });
 
@@ -160,6 +161,7 @@ class StreamInfo {
   final String codec;
   final String encoderName;
   final String mode;
+  final int syncDelayMs;
   final int viewerCount;
 
   factory StreamInfo.fromJson(Map<String, dynamic> json) {
@@ -177,7 +179,189 @@ class StreamInfo {
       codec: json['codec'] as String? ?? 'H264',
       encoderName: json['encoderName'] as String? ?? '',
       mode: json['mode'] as String? ?? 'webrtc',
+      syncDelayMs: (json['syncDelayMs'] as num?)?.toInt() ?? 0,
       viewerCount: (json['viewerCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class DuelSongInfo {
+  const DuelSongInfo({
+    this.chartId = '',
+    this.chartType = '',
+    required this.title,
+    this.artist = '',
+    this.difficulty = '',
+    this.level = '',
+    this.charter = '',
+    this.bpm = '',
+    this.coverUrl = '',
+    this.detectedBy = '',
+  });
+
+  final String chartId;
+  final String chartType;
+  final String title;
+  final String artist;
+  final String difficulty;
+  final String level;
+  final String charter;
+  final String bpm;
+  final String coverUrl;
+  final String detectedBy;
+
+  factory DuelSongInfo.fromJson(Map<String, dynamic> json) {
+    return DuelSongInfo(
+      chartId: json['chartId'] as String? ?? '',
+      chartType: json['chartType'] as String? ?? '',
+      title: json['title'] as String? ?? '',
+      artist: json['artist'] as String? ?? '',
+      difficulty: json['difficulty'] as String? ?? '',
+      level: json['level'] as String? ?? '',
+      charter: json['charter'] as String? ?? '',
+      bpm: json['bpm'] as String? ?? '',
+      coverUrl: json['coverUrl'] as String? ?? '',
+      detectedBy: json['detectedBy'] as String? ?? '',
+    );
+  }
+}
+
+class DuelPlayerLive {
+  const DuelPlayerLive({
+    required this.streamId,
+    required this.playerName,
+    required this.rate,
+    required this.deltaFrom101,
+    this.delayMs = 0,
+    this.screenState = '',
+  });
+
+  final String streamId;
+  final String playerName;
+  final double rate;
+  final double deltaFrom101;
+  final int delayMs;
+  final String screenState;
+
+  factory DuelPlayerLive.fromJson(Map<String, dynamic> json) {
+    return DuelPlayerLive(
+      streamId: json['streamId'] as String? ?? '',
+      playerName: json['playerName'] as String? ?? '',
+      rate: (json['rate'] as num?)?.toDouble() ?? 101.0,
+      deltaFrom101: (json['deltaFrom101'] as num?)?.toDouble() ?? 0.0,
+      delayMs: (json['delayMs'] as num?)?.toInt() ?? 0,
+      screenState: json['screenState'] as String? ?? '',
+    );
+  }
+}
+
+class DuelPlayerResult {
+  const DuelPlayerResult({
+    required this.streamId,
+    required this.playerName,
+    required this.achievement,
+    required this.rank,
+    this.critical = 0,
+    this.perfect = 0,
+    this.great = 0,
+    this.good = 0,
+    this.miss = 0,
+    this.early = 0,
+    this.late = 0,
+    this.dxScore = 0,
+    this.comboBadge = '',
+  });
+
+  final String streamId;
+  final String playerName;
+  final double achievement;
+  final String rank;
+  final int critical;
+  final int perfect;
+  final int great;
+  final int good;
+  final int miss;
+  final int early;
+  final int late;
+  final int dxScore;
+  final String comboBadge;
+
+  factory DuelPlayerResult.fromJson(Map<String, dynamic> json) {
+    return DuelPlayerResult(
+      streamId: json['streamId'] as String? ?? '',
+      playerName: json['playerName'] as String? ?? '',
+      achievement: (json['achievement'] as num?)?.toDouble() ?? 0.0,
+      rank: json['rank'] as String? ?? '',
+      critical: (json['critical'] as num?)?.toInt() ?? 0,
+      perfect: (json['perfect'] as num?)?.toInt() ?? 0,
+      great: (json['great'] as num?)?.toInt() ?? 0,
+      good: (json['good'] as num?)?.toInt() ?? 0,
+      miss: (json['miss'] as num?)?.toInt() ?? 0,
+      early: (json['early'] as num?)?.toInt() ?? 0,
+      late: (json['late'] as num?)?.toInt() ?? 0,
+      dxScore: (json['dxScore'] as num?)?.toInt() ?? 0,
+      comboBadge: json['comboBadge'] as String? ?? '',
+    );
+  }
+}
+
+class DuelState {
+  const DuelState({
+    this.phase = 'GAMEPLAY',
+    this.song,
+    this.livePlayers = const {},
+    this.results = const {},
+    this.syncEnabled = true,
+    this.streamDelaysMs = const {},
+    this.audioFocusId = '',
+    this.audioMode = 'SINGLE_FOCUS',
+    this.hostRendererOn = false,
+    this.roundNumber = 1,
+  });
+
+  final String phase; // GAMEPLAY | RESULTS
+  final DuelSongInfo? song;
+  final Map<String, DuelPlayerLive> livePlayers;
+  final Map<String, DuelPlayerResult> results;
+  final bool syncEnabled;
+  final Map<String, int> streamDelaysMs;
+  final String audioFocusId;
+  final String audioMode;
+  final bool hostRendererOn;
+  final int roundNumber;
+
+  factory DuelState.fromJson(Map<String, dynamic> json) {
+    final rawLive = json['livePlayers'] as Map? ?? const {};
+    final liveMap = <String, DuelPlayerLive>{};
+    rawLive.forEach((k, v) {
+      if (v is Map<String, dynamic>) {
+        liveMap[k.toString()] = DuelPlayerLive.fromJson(v);
+      }
+    });
+    final rawRes = json['results'] as Map? ?? const {};
+    final resMap = <String, DuelPlayerResult>{};
+    rawRes.forEach((k, v) {
+      if (v is Map<String, dynamic>) {
+        resMap[k.toString()] = DuelPlayerResult.fromJson(v);
+      }
+    });
+    final rawDelays = json['streamDelaysMs'] as Map? ?? const {};
+    final delayMap = <String, int>{};
+    rawDelays.forEach((k, v) {
+      if (v is num) delayMap[k.toString()] = v.toInt();
+    });
+    final rawSong = json['song'];
+    return DuelState(
+      phase: (json['phase'] as String? ?? 'GAMEPLAY').toUpperCase(),
+      song: rawSong is Map<String, dynamic> ? DuelSongInfo.fromJson(rawSong) : null,
+      livePlayers: liveMap,
+      results: resMap,
+      syncEnabled: json['syncEnabled'] as bool? ?? true,
+      streamDelaysMs: delayMap,
+      audioFocusId: json['audioFocusId'] as String? ?? '',
+      audioMode: json['audioMode'] as String? ?? 'SINGLE_FOCUS',
+      hostRendererOn: json['hostRendererOn'] as bool? ?? false,
+      roundNumber: (json['roundNumber'] as num?)?.toInt() ?? 1,
     );
   }
 }
@@ -227,9 +411,11 @@ class RoomSnapshot {
     required this.roomName,
     required this.hostPeerId,
     required this.hasPassword,
+    this.astrodxDuel = false,
     required this.members,
     required this.streams,
     this.chatHistory = const [],
+    this.duelState,
   });
 
   final String roomId;
@@ -237,20 +423,24 @@ class RoomSnapshot {
   final String roomName;
   final String hostPeerId;
   final bool hasPassword;
+  final bool astrodxDuel;
   final List<MemberInfo> members;
   final List<StreamInfo> streams;
   final List<RoomChatMessage> chatHistory;
+  final DuelState? duelState;
 
   factory RoomSnapshot.fromJson(Map<String, dynamic> json) {
     final rawMembers = json['members'] as List? ?? const [];
     final rawStreams = json['streams'] as List? ?? const [];
     final rawChat = json['chatHistory'] as List? ?? const [];
+    final rawDuel = json['duelState'];
     return RoomSnapshot(
       roomId: json['roomId'] as String? ?? '',
       roomCode: json['roomCode'] as String? ?? '',
       roomName: json['roomName'] as String? ?? '星穹观测站',
       hostPeerId: json['hostPeerId'] as String? ?? '',
       hasPassword: json['hasPassword'] as bool? ?? false,
+      astrodxDuel: json['astrodxDuel'] as bool? ?? false,
       members: rawMembers
           .whereType<Map<String, dynamic>>()
           .map(MemberInfo.fromJson)
@@ -263,6 +453,7 @@ class RoomSnapshot {
           .whereType<Map<String, dynamic>>()
           .map(RoomChatMessage.fromJson)
           .toList(),
+      duelState: rawDuel is Map<String, dynamic> ? DuelState.fromJson(rawDuel) : null,
     );
   }
 }
@@ -275,6 +466,7 @@ class DiscoveryBeacon {
     required this.hostIp,
     required this.wsPort,
     required this.hasPassword,
+    this.astrodxDuel = false,
     required this.memberCount,
     required this.streamingCount,
     required this.lastSeenMs,
@@ -286,6 +478,7 @@ class DiscoveryBeacon {
   final String hostIp;
   final int wsPort;
   final bool hasPassword;
+  final bool astrodxDuel;
   final int memberCount;
   final int streamingCount;
   final int lastSeenMs;
@@ -301,6 +494,7 @@ class DiscoveryBeacon {
       hostIp: (reportedIp != null && reportedIp.isNotEmpty) ? reportedIp : senderIp,
       wsPort: (json['wsPort'] as num?)?.toInt() ?? 7788,
       hasPassword: json['hasPassword'] as bool? ?? false,
+      astrodxDuel: json['astrodxDuel'] as bool? ?? false,
       memberCount: (json['memberCount'] as num?)?.toInt() ?? 1,
       streamingCount: (json['streamingCount'] as num?)?.toInt() ?? 0,
       lastSeenMs: DateTime.now().millisecondsSinceEpoch,
