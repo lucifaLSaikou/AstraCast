@@ -362,6 +362,10 @@ func (h *Hub) dispatch(p *peerConn, env protocol.Envelope) {
 		h.handleDuelUpdate(p, env.RequestID, env.Payload)
 	case "duel.reset":
 		h.handleDuelReset(p, env.RequestID, env.Payload)
+	case "duel.command":
+		h.handleDuelCommand(p, env.RequestID, env.Payload)
+	case "duel.notice":
+		h.handleDuelNotice(p, env.RequestID, env.Payload)
 	case "webrtc.offer":
 		h.handleWebRTCOffer(p, env.RequestID, env.Payload)
 	case "webrtc.answer":
@@ -881,7 +885,13 @@ func (h *Hub) handleDuelUpdate(p *peerConn, reqID string, raw json.RawMessage) {
 		ph := strings.ToUpper(strings.TrimSpace(*req.Phase))
 		if ph == "GAMEPLAY" || ph == "RESULTS" {
 			d.Phase = ph
+			if ph == "GAMEPLAY" && req.ResultsUntilMs == nil {
+				d.ResultsUntilMs = 0
+			}
 		}
+	}
+	if req.ResultsUntilMs != nil {
+		d.ResultsUntilMs = *req.ResultsUntilMs
 	}
 	if req.ClearSong {
 		d.Song = nil
@@ -891,6 +901,9 @@ func (h *Hub) handleDuelUpdate(p *peerConn, reqID string, raw json.RawMessage) {
 			s.UpdatedAtMs = now
 		}
 		d.Song = &s
+	}
+	if req.ClearLivePlayers {
+		d.LivePlayers = make(map[string]protocol.DuelPlayerLive)
 	}
 	if req.LivePlayers != nil {
 		if d.LivePlayers == nil {
@@ -905,6 +918,9 @@ func (h *Hub) handleDuelUpdate(p *peerConn, reqID string, raw json.RawMessage) {
 			}
 			d.LivePlayers[sid] = lp
 		}
+	}
+	if req.ClearResults {
+		d.Results = make(map[string]protocol.DuelPlayerResult)
 	}
 	if req.Results != nil {
 		if d.Results == nil {
@@ -934,6 +950,11 @@ func (h *Hub) handleDuelUpdate(p *peerConn, reqID string, raw json.RawMessage) {
 	}
 	if req.HostRendererOn != nil {
 		d.HostRendererOn = *req.HostRendererOn
+		if *req.HostRendererOn {
+			d.HostRendererPeerID = p.id
+		} else if d.HostRendererPeerID == p.id {
+			d.HostRendererPeerID = ""
+		}
 	}
 	delaysChanged := false
 	if req.StreamDelaysMs != nil {
@@ -985,6 +1006,7 @@ func (h *Hub) handleDuelReset(p *peerConn, reqID string, raw json.RawMessage) {
 	}
 	r.duel.RoundNumber++
 	r.duel.Phase = "GAMEPLAY"
+	r.duel.ResultsUntilMs = 0
 	r.duel.LivePlayers = make(map[string]protocol.DuelPlayerLive)
 	r.duel.Results = make(map[string]protocol.DuelPlayerResult)
 	r.duel.StreamDelaysMs = make(map[string]int)
@@ -1009,6 +1031,195 @@ func (h *Hub) handleDuelReset(p *peerConn, reqID string, raw json.RawMessage) {
 		m.sendJSON("duel.state", "", duelSnap)
 		m.sendJSON("room.state", "", roomSnap)
 	}
+}
+
+func (h *Hub) handleDuelCommand(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.DuelCommandRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return
+	}
+	action := strings.TrimSpace(req.Action)
+	if action == "" {
+		return
+	}
+	h.mu.RLock()
+	r, ok := h.rooms[p.roomCode]
+	if !ok {
+		h.mu.RUnlock()
+		return
+	}
+	members := snapshotPeers(r)
+	h.mu.RUnlock()
+
+	payload := map[string]any{
+		"action":     action,
+		"fromPeerId": p.id,
+		"tsMs":       time.Now().UnixMilli(),
+	}
+	for _, m := range members {
+		m.sendJSON("duel.command", "", payload)
+	}
+	if reqID != "" {
+		p.sendJSON("duel.command.ack", reqID, map[string]any{"ok": true, "action": action})
+	}
+}
+
+func (h *Hub) handleDuelNotice(p *peerConn, reqID string, raw json.RawMessage) {
+	var req protocol.DuelNoticePayload
+	if err := json.Unmarshal(raw, &req); err != nil {
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "bad_payload", Message: "Invalid duel.notice payload"})
+		return
+	}
+	req.Stage = strings.ToUpper(strings.TrimSpace(req.Stage))
+	req.Title = strings.TrimSpace(req.Title)
+	req.Body = strings.TrimSpace(req.Body)
+	req.TargetPeerID = strings.TrimSpace(req.TargetPeerID)
+	req.TargetStreamID = strings.TrimSpace(req.TargetStreamID)
+	if req.Title == "" && req.Body == "" {
+		return
+	}
+	if req.TimestampMs == 0 {
+		req.TimestampMs = time.Now().UnixMilli()
+	}
+
+	h.mu.Lock()
+	roomCode := p.roomCode
+	r, ok := h.rooms[roomCode]
+	if !ok {
+		h.mu.Unlock()
+		p.sendJSON("error", reqID, protocol.ErrorPayload{Code: "not_in_room", Message: "请先加入房间"})
+		return
+	}
+	if req.RoundNumber == 0 && r.duel != nil {
+		req.RoundNumber = r.duel.RoundNumber
+	}
+
+	playingPeers := make(map[string]bool)
+	if r.duel != nil {
+		for sid, lp := range r.duel.LivePlayers {
+			if strings.ToUpper(strings.TrimSpace(lp.ScreenState)) == "PLAYING" {
+				if st, exists := r.streams[sid]; exists {
+					playingPeers[st.info.PublisherID] = true
+				}
+			}
+		}
+	}
+
+	hasExplicitTarget := req.TargetPeerID != "" || req.TargetStreamID != ""
+	var wsTargets []*peerConn
+	var ingestTargets []*ingest.Session
+	seenSess := make(map[*ingest.Session]bool)
+
+	addIngestIfIOS := func(st *activeStream) {
+		if st == nil || st.ingestSess == nil || !st.ingestSess.IsConnected() {
+			return
+		}
+		if strings.ToLower(st.info.PublisherPlat) != "ios" {
+			return
+		}
+		if seenSess[st.ingestSess] {
+			return
+		}
+		seenSess[st.ingestSess] = true
+		ingestTargets = append(ingestTargets, st.ingestSess)
+	}
+
+	if hasExplicitTarget {
+		targetPeerID := req.TargetPeerID
+		if req.TargetStreamID != "" {
+			if st, exists := r.streams[req.TargetStreamID]; exists {
+				if targetPeerID == "" {
+					targetPeerID = st.info.PublisherID
+				}
+				addIngestIfIOS(st)
+			}
+		}
+		if targetPeerID != "" {
+			if m, exists := r.members[targetPeerID]; exists {
+				wsTargets = append(wsTargets, m)
+			}
+			for _, st := range r.streams {
+				if st.info.PublisherID == targetPeerID {
+					addIngestIfIOS(st)
+				}
+			}
+		}
+	} else {
+		skipPlaying := req.Stage != "STREAM_STALLED"
+		for id, m := range r.members {
+			if skipPlaying && playingPeers[id] {
+				continue
+			}
+			wsTargets = append(wsTargets, m)
+		}
+		for _, st := range r.streams {
+			if skipPlaying && playingPeers[st.info.PublisherID] {
+				continue
+			}
+			addIngestIfIOS(st)
+		}
+	}
+
+	var chatMsg *protocol.ChatMessage
+	var allMembers []*peerConn
+	if req.AlsoChat {
+		chatText := req.Title
+		if req.Title != "" && req.Body != "" {
+			chatText = req.Title + " · " + req.Body
+		} else if req.Body != "" {
+			chatText = req.Body
+		}
+		if len([]rune(chatText)) > 400 {
+			chatText = string([]rune(chatText)[:400])
+		}
+		msg := protocol.ChatMessage{
+			ID:             "msg_" + randomHex(6),
+			RoomCode:       roomCode,
+			SenderPeerID:   p.id,
+			SenderName:     "AstroDX 赛场播报",
+			SenderPlatform: p.platform,
+			IsSystem:       true,
+			Side:           "SYSTEM",
+			Text:           chatText,
+			TimestampMs:    req.TimestampMs,
+		}
+		r.chatHistory = append(r.chatHistory, msg)
+		if len(r.chatHistory) > 100 {
+			r.chatHistory = r.chatHistory[len(r.chatHistory)-100:]
+		}
+		chatMsg = &msg
+		allMembers = snapshotPeers(r)
+	}
+	h.mu.Unlock()
+
+	for _, m := range wsTargets {
+		m.sendJSON("duel.notice", "", req)
+	}
+	for _, sess := range ingestTargets {
+		s := sess
+		title := req.Title
+		body := req.Body
+		go func() {
+			if err := s.SendNotice(title, body); err != nil {
+				log.Printf("[hub] ios reverse notice failed on stream %s: %v", s.StreamID, err)
+			}
+		}()
+	}
+	if chatMsg != nil {
+		for _, m := range allMembers {
+			m.sendJSON("chat.message", "", *chatMsg)
+		}
+	}
+	if reqID != "" {
+		p.sendJSON("duel.notice.ack", reqID, map[string]any{
+			"ok":            true,
+			"stage":         req.Stage,
+			"wsTargets":     len(wsTargets),
+			"nativeTargets": len(ingestTargets),
+		})
+	}
+	log.Printf("[hub] duel.notice [%s] stage=%s targets(ws=%d,ios=%d) title=%q",
+		roomCode, req.Stage, len(wsTargets), len(ingestTargets), req.Title)
 }
 
 func (h *Hub) handleWebRTCOffer(p *peerConn, reqID string, raw json.RawMessage) {
@@ -1285,8 +1496,18 @@ func (h *Hub) leaveCurrentRoom(p *peerConn, isDisconnect bool) {
 		}
 	}
 
+	// Release hostRendererOn if the peer acting as AI renderer left/disconnected so another renderer (e.g. OBS) can take over.
+	rendererReleased := false
+	if r.duel != nil && r.duel.HostRendererPeerID == p.id {
+		r.duel.HostRendererOn = false
+		r.duel.HostRendererPeerID = ""
+		r.duel.UpdatedAtMs = time.Now().UnixMilli()
+		rendererReleased = true
+	}
+
 	// Migrate host if room still has members; destroy room only when both members and detached streams are gone.
 	var snap protocol.RoomSnapshot
+	var duelSnap *protocol.DuelState
 	var members []*peerConn
 	if len(r.members) == 0 && len(r.streams) == 0 {
 		delete(h.rooms, code)
@@ -1298,6 +1519,9 @@ func (h *Hub) leaveCurrentRoom(p *peerConn, isDisconnect bool) {
 			}
 		}
 		snap = r.snapshot()
+		if rendererReleased && r.duel != nil {
+			duelSnap = cloneDuelState(r.duel)
+		}
 		members = snapshotPeers(r)
 	}
 	h.mu.Unlock()
@@ -1312,6 +1536,9 @@ func (h *Hub) leaveCurrentRoom(p *peerConn, isDisconnect bool) {
 	}
 	for _, m := range members {
 		m.sendJSON("room.state", "", snap)
+		if duelSnap != nil {
+			m.sendJSON("duel.state", "", duelSnap)
+		}
 	}
 }
 

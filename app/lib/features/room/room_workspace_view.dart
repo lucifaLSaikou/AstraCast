@@ -344,6 +344,21 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
                     ),
                     const SizedBox(height: 10),
                   ],
+                  if (controller.latestDuelNotice != null && !controller.isDuelSpectating) ...[
+                    _buildRoomAlertBanner(
+                      color: controller.latestDuelNotice!.stage == 'STREAM_STALLED'
+                          ? AstraColors.redshiftAlert
+                          : (controller.latestDuelNotice!.stage == 'RESULTS_READY'
+                              ? AstraColors.supernovaGold
+                              : AstraColors.emeraldSignal),
+                      message: controller.latestDuelNotice!.body.isNotEmpty
+                          ? '${controller.latestDuelNotice!.title} · ${controller.latestDuelNotice!.body}'
+                          : controller.latestDuelNotice!.title,
+                      icon: Icons.notifications_active_rounded,
+                      onDismiss: controller.clearDuelNotice,
+                    ),
+                    const SizedBox(height: 10),
+                  ],
                   if (controller.isPublishing) ...[
                     _buildPublishingStatusStrip(context),
                     const SizedBox(height: 12),
@@ -574,6 +589,7 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
     required Color color,
     required String message,
     bool loading = false,
+    IconData icon = Icons.error_outline_rounded,
     VoidCallback? onDismiss,
   }) {
     return Container(
@@ -592,7 +608,7 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
               child: CircularProgressIndicator(strokeWidth: 2, color: color),
             )
           else
-            Icon(Icons.error_outline_rounded, color: color, size: 18),
+            Icon(icon, color: color, size: 18),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
@@ -971,6 +987,23 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
                 color: AstraColors.starlightCyan,
                 message: controller.statusNotice!,
                 loading: true,
+              ),
+            ),
+
+          if (controller.latestDuelNotice != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+              child: _buildRoomAlertBanner(
+                color: controller.latestDuelNotice!.stage == 'STREAM_STALLED'
+                    ? AstraColors.redshiftAlert
+                    : (controller.latestDuelNotice!.stage == 'RESULTS_READY'
+                        ? AstraColors.supernovaGold
+                        : AstraColors.emeraldSignal),
+                message: controller.latestDuelNotice!.body.isNotEmpty
+                    ? '${controller.latestDuelNotice!.title} · ${controller.latestDuelNotice!.body}'
+                    : controller.latestDuelNotice!.title,
+                icon: Icons.notifications_active_rounded,
+                onDismiss: controller.clearDuelNotice,
               ),
             ),
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -22,11 +23,11 @@ const List<Color> _duelAccents = [
 ];
 
 /// Native AstroDX Duel Spectator Stage ([观战模式]):
-/// - No Mappool, No Teams: pure individual 1v1 / 1v1v1 / 1v1v1v1... grid
-/// - Per-player live achievement score bar directly underneath each player's video window
-/// - Synchronized multi-stream WebRTC playback driven by Go SFU delay buffer
-/// - Auto-detected Song Banner + Final Settlement Ranking & Judgement Breakdown View
-class DuelSpectatorStage extends StatelessWidget {
+/// - Full-auto flow: Song Intro detection -> Audio/Visual Auto-Sync -> 14Hz Live Scoring ->
+///   5s Auto Final Ranking Showcase -> Auto Return
+/// - Minimal top bar (OBS Source Copy + Collapsible Debug Menu + Exit); manual controls stay hidden
+///   unless opened for troubleshooting.
+class DuelSpectatorStage extends StatefulWidget {
   const DuelSpectatorStage({
     super.key,
     required this.controller,
@@ -35,6 +36,35 @@ class DuelSpectatorStage extends StatelessWidget {
 
   final AstraCastController controller;
   final bool isFullScreenRoute;
+
+  @override
+  State<DuelSpectatorStage> createState() => _DuelSpectatorStageState();
+}
+
+class _DuelSpectatorStageState extends State<DuelSpectatorStage> {
+  AstraCastController get controller => widget.controller;
+  bool _showDebugDelayControls = false;
+  Timer? _countdownTicker;
+
+  @override
+  void initState() {
+    super.initState();
+    _countdownTicker = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      final until = controller.duelState.resultsUntilMs;
+      if (mounted &&
+          controller.duelState.phase == 'RESULTS' &&
+          until > 0 &&
+          until > DateTime.now().millisecondsSinceEpoch - 400) {
+        setState(() {});
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _countdownTicker?.cancel();
+    super.dispose();
+  }
 
   String _versusLabel(int count) {
     if (count <= 1) return count == 1 ? 'SOLO' : '1v1';
@@ -57,14 +87,14 @@ class DuelSpectatorStage extends StatelessWidget {
       if (ok && context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('已在浏览器启动主机 1080p60 AI 识曲/识分/自动同步引擎，识别结果将实时回传至本观战模式！'),
+            content: Text('已在浏览器打开导播调试舞台'),
           ),
         );
         return;
       }
     }
     if (context.mounted) {
-      _copyUrl(context, url, '主机渲染/导播舞台链接');
+      _copyUrl(context, url, '导播舞台链接');
     }
   }
 
@@ -85,26 +115,88 @@ class DuelSpectatorStage extends StatelessWidget {
           end: Alignment.bottomCenter,
           colors: [Color(0xFF060917), Color(0xFF0C1229), Color(0xFF050814)],
         ),
-        borderRadius: BorderRadius.circular(isFullScreenRoute ? 0 : 20),
-        border: isFullScreenRoute ? null : Border.all(color: AstraColors.borderGlow),
+        borderRadius: BorderRadius.circular(widget.isFullScreenRoute ? 0 : 20),
+        border: widget.isFullScreenRoute ? null : Border.all(color: AstraColors.borderGlow),
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(
         children: [
           _buildDuelTopBar(context, room, duel, streams.length, isResults, isCompact),
+          if (controller.latestDuelNotice != null)
+            _buildStageNoticeBanner(controller.latestDuelNotice!),
           Expanded(
             child: Padding(
               padding: EdgeInsets.fromLTRB(isCompact ? 10 : 14, 6, isCompact ? 10 : 14, 10),
-              child: isResults
-                  ? _buildResultsRankingView(duel, isCompact)
-                  : Column(
-                      children: [
-                        Expanded(child: _buildGameplayGrid(context, streams, duel, isCompact)),
-                        const SizedBox(height: 10),
-                        _buildNowPlayingBar(duel.song, isCompact),
-                      ],
-                    ),
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 360),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                transitionBuilder: (child, anim) => FadeTransition(
+                  opacity: anim,
+                  child: ScaleTransition(
+                    scale: Tween<double>(begin: 0.98, end: 1.0).animate(anim),
+                    child: child,
+                  ),
+                ),
+                child: isResults
+                    ? KeyedSubtree(
+                        key: const ValueKey('duel_results_scene'),
+                        child: _buildResultsRankingView(duel, isCompact),
+                      )
+                    : KeyedSubtree(
+                        key: const ValueKey('duel_gameplay_scene'),
+                        child: Column(
+                          children: [
+                            Expanded(child: _buildGameplayGrid(context, streams, duel, isCompact)),
+                            const SizedBox(height: 10),
+                            _buildNowPlayingBar(duel.song, isCompact),
+                          ],
+                        ),
+                      ),
+              ),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStageNoticeBanner(DuelStageNotice notice) {
+    final isResults = notice.stage == 'RESULTS_READY' || notice.stage == 'PLAYER_SETTLED';
+    final isWarn = notice.stage == 'STREAM_STALLED';
+    final accent = isWarn
+        ? AstraColors.redshiftAlert
+        : (isResults ? AstraColors.supernovaGold : AstraColors.emeraldSignal);
+
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 260),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: 0.16),
+        border: Border(bottom: BorderSide(color: accent.withValues(alpha: 0.55))),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            isWarn
+                ? Icons.warning_amber_rounded
+                : (isResults ? Icons.emoji_events_rounded : Icons.notifications_active_rounded),
+            size: 16,
+            color: accent,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              notice.body.isNotEmpty ? '${notice.title} · ${notice.body}' : notice.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: accent),
+            ),
+          ),
+          InkWell(
+            onTap: controller.clearDuelNotice,
+            child: Icon(Icons.close_rounded, size: 16, color: accent),
           ),
         ],
       ),
@@ -192,7 +284,7 @@ class DuelSpectatorStage extends StatelessWidget {
                     border: Border.all(color: AstraColors.emeraldSignal.withValues(alpha: 0.65)),
                   ),
                   child: Text(
-                    '⚡ 同步 +${(maxDelay / 1000).toStringAsFixed(2)}s',
+                    '⚡ 已自动同步 +${(maxDelay / 1000).toStringAsFixed(2)}s',
                     style: const TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w800,
@@ -205,49 +297,146 @@ class DuelSpectatorStage extends StatelessWidget {
           ),
 
           Wrap(
-            spacing: 7,
+            spacing: 8,
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              // Phase Toggle: Gameplay vs Results Ranking
               _StageActionChip(
-                icon: Icons.grid_view_rounded,
-                label: '对决画面',
-                active: !isResults,
-                onTap: () => controller.setDuelPhase('GAMEPLAY'),
+                icon: Icons.cast_connected_rounded,
+                label: '复制 OBS 源',
+                accentColor: AstraColors.emeraldSignal,
+                onTap: () => _copyUrl(
+                  context,
+                  controller.duelWebStageUrl(obs: true, useShareableHost: true),
+                  '一体化全自动 OBS 浏览器源地址',
+                ),
               ),
-              _StageActionChip(
-                icon: Icons.emoji_events_rounded,
-                label: '结算排名 (${duel.results.length})',
-                active: isResults,
-                accentColor: AstraColors.supernovaGold,
-                onTap: () => controller.setDuelPhase('RESULTS'),
-              ),
-              _StageActionChip(
-                icon: Icons.auto_awesome_rounded,
-                label: duel.hostRendererOn ? 'AI 渲染器在线' : '启动 AI 识曲/同步台',
-                accentColor: duel.hostRendererOn ? AstraColors.emeraldSignal : AstraColors.starlightCyan,
-                onTap: () => _launchHostRenderer(context),
-              ),
-              if (!isCompact)
-                _StageActionChip(
-                  icon: Icons.cast_connected_rounded,
-                  label: '复制 OBS 源',
-                  onTap: () => _copyUrl(
-                    context,
-                    controller.duelWebStageUrl(obs: true, useShareableHost: true),
-                    'OBS 浏览器源地址',
+              PopupMenuButton<String>(
+                tooltip: '异常调试工具',
+                color: const Color(0xF50B1128),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: const BorderSide(color: AstraColors.borderGlow),
+                ),
+                onSelected: (action) {
+                  switch (action) {
+                    case 'auto_sync':
+                      controller.triggerDuelAutoSync();
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('已通知引擎重新执行画面音符流/声纹自动同步...')),
+                      );
+                      break;
+                    case 'toggle_nudge':
+                      setState(() => _showDebugDelayControls = !_showDebugDelayControls);
+                      break;
+                    case 'reset_delays':
+                      controller.resetDuelDelays();
+                      break;
+                    case 'phase_toggle':
+                      controller.setDuelPhase(isResults ? 'GAMEPLAY' : 'RESULTS');
+                      break;
+                    case 'new_round':
+                      controller.resetDuelRound();
+                      break;
+                    case 'open_browser':
+                      _launchHostRenderer(context);
+                      break;
+                  }
+                },
+                itemBuilder: (_) => [
+                  const PopupMenuItem(
+                    value: 'auto_sync',
+                    child: Row(
+                      children: [
+                        Icon(Icons.sync_rounded, size: 16, color: AstraColors.emeraldSignal),
+                        SizedBox(width: 8),
+                        Text('立即重新同步画面 (±10s)'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'toggle_nudge',
+                    child: Row(
+                      children: [
+                        Icon(
+                          _showDebugDelayControls ? Icons.visibility_off_rounded : Icons.tune_rounded,
+                          size: 16,
+                          color: AstraColors.starlightCyan,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(_showDebugDelayControls ? '隐藏手动延迟微调条' : '显示手动延迟微调条'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'reset_delays',
+                    child: Row(
+                      children: [
+                        Icon(Icons.restore_rounded, size: 16, color: AstraColors.stardustSecondary),
+                        SizedBox(width: 8),
+                        Text('画面延迟全部归零'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuDivider(),
+                  PopupMenuItem(
+                    value: 'phase_toggle',
+                    child: Row(
+                      children: [
+                        Icon(
+                          isResults ? Icons.grid_view_rounded : Icons.emoji_events_rounded,
+                          size: 16,
+                          color: AstraColors.supernovaGold,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(isResults ? '切回对决画面' : '查看结算排名页'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'new_round',
+                    child: Row(
+                      children: [
+                        Icon(Icons.restart_alt_rounded, size: 16, color: AstraColors.pulsarViolet),
+                        SizedBox(width: 8),
+                        Text('手动重置新一局'),
+                      ],
+                    ),
+                  ),
+                  const PopupMenuItem(
+                    value: 'open_browser',
+                    child: Row(
+                      children: [
+                        Icon(Icons.open_in_browser_rounded, size: 16, color: AstraColors.starlightCyan),
+                        SizedBox(width: 8),
+                        Text('在浏览器打开导播台'),
+                      ],
+                    ),
+                  ),
+                ],
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xAA101734),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: AstraColors.stardustMuted.withValues(alpha: 0.45)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.build_circle_outlined, size: 14, color: AstraColors.stardustSecondary),
+                      SizedBox(width: 5),
+                      Text(
+                        '调试',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                          color: AstraColors.stardustPrimary,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-              _StageActionChip(
-                icon: Icons.restore_rounded,
-                label: '延迟归零',
-                onTap: controller.resetDuelDelays,
-              ),
-              _StageActionChip(
-                icon: Icons.restart_alt_rounded,
-                label: '新一局',
-                onTap: () => controller.resetDuelRound(),
               ),
               _StageActionChip(
                 icon: Icons.close_rounded,
@@ -281,21 +470,25 @@ class DuelSpectatorStage extends StatelessWidget {
               const Icon(Icons.auto_awesome_rounded, size: 42, color: AstraColors.pulsarViolet),
               const SizedBox(height: 12),
               const Text(
-                'AstroDX 个人对决观战舞台已就绪',
+                'AstroDX 全自动观战舞台已就绪',
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900, color: Colors.white),
               ),
               const SizedBox(height: 8),
               const Text(
-                '等待房间内选手开启屏幕投映（支持 1v1 / 1v1v1 / 1v1v1v1… 任意人数自动网格布局）。\n点击上方「启动 AI 识曲/同步台」即可由主机/服务器自动识别曲目、达成率、结算排名并同步各路画面延迟！',
+                '等待房间内选手开启屏幕投映（支持 1v1 / 1v1v1 / 1v1v1v1… 自动排版）。\n选手进歌后将全自动识别曲目、同步多路画面延迟、14Hz 实时追踪达成率，并在全员完曲后自动展示 5 秒最终排名！',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 13, color: AstraColors.stardustSecondary, height: 1.5),
               ),
               const SizedBox(height: 16),
               AstraGradientButton(
-                label: '启动主机 1080p AI 渲染与自动同步引擎',
-                icon: Icons.rocket_launch_rounded,
+                label: '复制一体化 OBS 直播浏览器源地址',
+                icon: Icons.cast_connected_rounded,
                 compact: true,
-                onPressed: () => _launchHostRenderer(context),
+                onPressed: () => _copyUrl(
+                  context,
+                  controller.duelWebStageUrl(obs: true, useShareableHost: true),
+                  '一体化全自动 OBS 浏览器源地址',
+                ),
               ),
             ],
           ),
@@ -359,7 +552,9 @@ class DuelSpectatorStage extends StatelessWidget {
               rate: rate,
               leaderRate: leaderRate,
               screenState: res != null ? 'RESULT' : (lp?.screenState ?? ''),
+              isReconnecting: res == null && (lp?.streamStatus == 'RECONNECTING'),
               delayMs: delayMs,
+              showDebugDelays: _showDebugDelayControls,
               onFocusAudio: () => controller.focusDuelAudio(st.streamId),
               onNudgeDelay: (delta) => controller.nudgeDuelStreamDelay(st.streamId, delta),
             );
@@ -375,92 +570,106 @@ class DuelSpectatorStage extends StatelessWidget {
   Widget _buildNowPlayingBar(DuelSongInfo? song, bool isCompact) {
     final hasSong = song != null && song.title.isNotEmpty;
     final coverWidget = hasSong ? _buildCoverImage(song.coverUrl, 58) : null;
+    final songKey = ValueKey<String>(hasSong ? '${song.chartId}_${song.title}_${song.difficulty}_${song.level}' : 'np_empty');
 
-    return Container(
-      height: isCompact ? 68 : 74,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      decoration: BoxDecoration(
-        color: const Color(0xE60A1026),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: AstraColors.pulsarViolet.withValues(alpha: 0.45)),
+    return AnimatedSwitcher(
+      duration: const Duration(milliseconds: 340),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (child, anim) => FadeTransition(
+        opacity: anim,
+        child: SlideTransition(
+          position: Tween<Offset>(begin: const Offset(0, 0.08), end: Offset.zero).animate(anim),
+          child: child,
+        ),
       ),
-      child: Row(
-        children: [
-          Container(
-            width: 56,
-            height: 56,
-            decoration: BoxDecoration(
-              color: const Color(0xFF101836),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: AstraColors.pulsarViolet.withValues(alpha: 0.7), width: 1.5),
+      child: Container(
+        key: songKey,
+        height: isCompact ? 68 : 74,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          color: const Color(0xE60A1026),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: AstraColors.pulsarViolet.withValues(alpha: 0.45)),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 56,
+              height: 56,
+              decoration: BoxDecoration(
+                color: const Color(0xFF101836),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: AstraColors.pulsarViolet.withValues(alpha: 0.7), width: 1.5),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: coverWidget ??
+                  const Center(
+                    child: Icon(Icons.music_note_rounded, color: AstraColors.pulsarViolet, size: 26),
+                  ),
             ),
-            clipBehavior: Clip.antiAlias,
-            child: coverWidget ??
-                const Center(
-                  child: Icon(Icons.music_note_rounded, color: AstraColors.pulsarViolet, size: 26),
-                ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Row(
-                  children: [
-                    if (hasSong && song.chartType.isNotEmpty) ...[
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                        decoration: BoxDecoration(
-                          color: song.chartType == 'ST'
-                              ? AstraColors.starlightCyan
-                              : (song.chartType == 'CUSTOM'
-                                  ? AstraColors.pulsarViolet
-                                  : const Color(0xFFEC4899)),
-                          borderRadius: BorderRadius.circular(5),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Row(
+                    children: [
+                      if (hasSong && song.chartType.isNotEmpty) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: song.chartType == 'ST'
+                                ? AstraColors.starlightCyan
+                                : (song.chartType == 'CUSTOM'
+                                    ? AstraColors.pulsarViolet
+                                    : const Color(0xFFEC4899)),
+                            borderRadius: BorderRadius.circular(5),
+                          ),
+                          child: Text(
+                            song.chartType,
+                            style: const TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w900,
+                              color: Colors.white,
+                            ),
+                          ),
                         ),
+                        const SizedBox(width: 7),
+                      ],
+                      Expanded(
                         child: Text(
-                          song.chartType,
+                          hasSong ? song.title : '等待玩家进入曲目加载界面（自动识别官方 1,513 曲库）...',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
-                            fontSize: 10,
+                            fontSize: 15.5,
                             fontWeight: FontWeight.w900,
                             color: Colors.white,
                           ),
                         ),
                       ),
-                      const SizedBox(width: 7),
                     ],
-                    Expanded(
-                      child: Text(
-                        hasSong ? song.title : '等待玩家进入曲目加载界面（自动识别官方 1,513 曲库）...',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w900,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  hasSong
-                      ? '${song.artist.isNotEmpty ? song.artist : "-"}${song.charter.isNotEmpty ? " · Charter: ${song.charter}" : ""}${song.bpm.isNotEmpty ? " · BPM ${song.bpm}" : ""}'
-                      : '打开「启动 AI 识曲/同步台」后自动捕获曲目与成绩',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 12, color: AstraColors.stardustSecondary),
-                ),
-              ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    hasSong
+                        ? '${song.artist.isNotEmpty ? song.artist : "-"}${song.charter.isNotEmpty ? " · Charter: ${song.charter}" : ""}${song.bpm.isNotEmpty ? " · BPM ${song.bpm}" : ""}'
+                        : '选手进入歌曲加载界面后自动匹配本地 1,513 谱面库显示曲目详情',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12, color: AstraColors.stardustSecondary),
+                  ),
+                ],
+              ),
             ),
-          ),
-          if (hasSong && (song.difficulty.isNotEmpty || song.level.isNotEmpty)) ...[
-            const SizedBox(width: 10),
-            _DifficultyBadge(difficulty: song.difficulty, level: song.level),
+            if (hasSong && (song.difficulty.isNotEmpty || song.level.isNotEmpty)) ...[
+              const SizedBox(width: 10),
+              _DifficultyBadge(difficulty: song.difficulty, level: song.level),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }
@@ -524,6 +733,47 @@ class DuelSpectatorStage extends StatelessWidget {
                   ],
                 ),
               ),
+              if (duel.resultsUntilMs > DateTime.now().millisecondsSinceEpoch) ...[
+                Builder(builder: (_) {
+                  final remMs = (duel.resultsUntilMs - DateTime.now().millisecondsSinceEpoch).clamp(0, 5000);
+                  final secs = (remMs / 1000).ceil();
+                  return Container(
+                    margin: const EdgeInsets.only(right: 12),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: const Color(0xCC060C1E),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: AstraColors.starlightCyan.withValues(alpha: 0.6)),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '${secs}s 后自动返回对决舞台',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w800,
+                            color: AstraColors.starlightCyan,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        SizedBox(
+                          width: 136,
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(999),
+                            child: LinearProgressIndicator(
+                              value: remMs / 5000.0,
+                              minHeight: 4,
+                              backgroundColor: const Color(0xFF040713),
+                              valueColor: const AlwaysStoppedAnimation<Color>(AstraColors.starlightCyan),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
+              ],
               if (song != null && (song.difficulty.isNotEmpty || song.level.isNotEmpty))
                 _DifficultyBadge(difficulty: song.difficulty, level: song.level),
             ],
@@ -782,7 +1032,9 @@ class _DuelPlayerCard extends StatelessWidget {
     required this.rate,
     required this.leaderRate,
     required this.screenState,
+    this.isReconnecting = false,
     required this.delayMs,
+    this.showDebugDelays = false,
     required this.onFocusAudio,
     required this.onNudgeDelay,
   });
@@ -795,7 +1047,9 @@ class _DuelPlayerCard extends StatelessWidget {
   final double? rate;
   final double? leaderRate;
   final String screenState;
+  final bool isReconnecting;
   final int delayMs;
+  final bool showDebugDelays;
   final VoidCallback onFocusAudio;
   final ValueChanged<int> onNudgeDelay;
 
@@ -840,24 +1094,45 @@ class _DuelPlayerCard extends StatelessWidget {
                         objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
                         filterQuality: FilterQuality.medium,
                       ),
-                    if (slot == null || !slot!.connected)
-                      Center(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            SizedBox(
-                              width: 24,
-                              height: 24,
-                              child: CircularProgressIndicator(strokeWidth: 2.2, color: accent),
+                    IgnorePointer(
+                      ignoring: !isReconnecting && slot != null && slot!.connected,
+                      child: AnimatedOpacity(
+                        duration: const Duration(milliseconds: 280),
+                        opacity: (isReconnecting || slot == null || !slot!.connected) ? 1.0 : 0.0,
+                        child: Container(
+                          color: const Color(0xCC050918),
+                          child: Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  width: 28,
+                                  height: 28,
+                                  child: CircularProgressIndicator(strokeWidth: 2.5, color: accent),
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  isReconnecting
+                                      ? '${stream.publisherName} 画面/识分中断，重连中...'
+                                      : '正在同步 ${stream.publisherName} 的画面...',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w700,
+                                    color: AstraColors.stardustPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                const Text(
+                                  '持续检测中，恢复后自动同步进度',
+                                  style: TextStyle(fontSize: 11, color: AstraColors.stardustMuted),
+                                ),
+                              ],
                             ),
-                            const SizedBox(height: 8),
-                            Text(
-                              '正在同步 ${stream.publisherName} 的画面...',
-                              style: const TextStyle(fontSize: 12, color: AstraColors.stardustSecondary),
-                            ),
-                          ],
+                          ),
                         ),
                       ),
+                    ),
                     // Top HUD Overlay
                     Positioned(
                       top: 8,
@@ -1012,23 +1287,25 @@ class _DuelPlayerCard extends StatelessWidget {
                     valueColor: AlwaysStoppedAnimation<Color>(borderColor),
                   ),
                 ),
-                const SizedBox(height: 5),
-                Row(
-                  children: [
-                    Text(
-                      '同步延迟 ${delayMs}ms',
-                      style: const TextStyle(fontSize: 10.5, color: AstraColors.stardustMuted),
-                    ),
-                    const Spacer(),
-                    _MiniNudgeBtn(label: '-200', onTap: () => onNudgeDelay(-200)),
-                    const SizedBox(width: 4),
-                    _MiniNudgeBtn(label: '-50', onTap: () => onNudgeDelay(-50)),
-                    const SizedBox(width: 4),
-                    _MiniNudgeBtn(label: '+50', onTap: () => onNudgeDelay(50)),
-                    const SizedBox(width: 4),
-                    _MiniNudgeBtn(label: '+200', onTap: () => onNudgeDelay(200)),
-                  ],
-                ),
+                if (showDebugDelays) ...[
+                  const SizedBox(height: 5),
+                  Row(
+                    children: [
+                      Text(
+                        '同步延迟 ${delayMs}ms',
+                        style: const TextStyle(fontSize: 10.5, color: AstraColors.stardustMuted),
+                      ),
+                      const Spacer(),
+                      _MiniNudgeBtn(label: '-200', onTap: () => onNudgeDelay(-200)),
+                      const SizedBox(width: 4),
+                      _MiniNudgeBtn(label: '-50', onTap: () => onNudgeDelay(-50)),
+                      const SizedBox(width: 4),
+                      _MiniNudgeBtn(label: '+50', onTap: () => onNudgeDelay(50)),
+                      const SizedBox(width: 4),
+                      _MiniNudgeBtn(label: '+200', onTap: () => onNudgeDelay(200)),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),
@@ -1043,14 +1320,12 @@ class _StageActionChip extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
-    this.active = false,
     this.accentColor,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
-  final bool active;
   final Color? accentColor;
 
   @override
@@ -1062,21 +1337,21 @@ class _StageActionChip extends StatelessWidget {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
         decoration: BoxDecoration(
-          color: active ? c.withValues(alpha: 0.28) : const Color(0xAA101734),
+          color: const Color(0xAA101734),
           borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: active ? c : c.withValues(alpha: 0.42)),
+          border: Border.all(color: c.withValues(alpha: 0.42)),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 14, color: active ? Colors.white : c),
+            Icon(icon, size: 14, color: c),
             const SizedBox(width: 5),
             Text(
               label,
-              style: TextStyle(
+              style: const TextStyle(
                 fontSize: 11.5,
                 fontWeight: FontWeight.w800,
-                color: active ? Colors.white : AstraColors.stardustPrimary,
+                color: AstraColors.stardustPrimary,
               ),
             ),
           ],

@@ -1,6 +1,7 @@
 import Flutter
 import ReplayKit
 import UIKit
+import UserNotifications
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
@@ -12,7 +13,20 @@ import UIKit
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    UNUserNotificationCenter.current().delegate = self
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    if #available(iOS 14.0, *) {
+      completionHandler([.banner, .sound])
+    } else {
+      completionHandler([.alert, .sound])
+    }
   }
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
@@ -43,10 +57,35 @@ import UIKit
           true
         )
         result(true)
+      case "requestNotificationPermission":
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+          DispatchQueue.main.async {
+            result(granted)
+          }
+        }
+      case "showDuelNotice":
+        let args = call.arguments as? [String: Any]
+        let title = (args?["title"] as? String) ?? "AstroDX 赛场提示"
+        let body = (args?["body"] as? String) ?? ""
+        self.postLocalDuelNotice(title: title, body: body)
+        result(true)
       default:
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  private func postLocalDuelNotice(title: String, body: String) {
+    let content = UNMutableNotificationContent()
+    content.title = title
+    content.body = body
+    content.sound = .default
+    let req = UNNotificationRequest(
+      identifier: "astracast.duel.\(UUID().uuidString)",
+      content: content,
+      trigger: nil
+    )
+    UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
   }
 
   /// Checks whether `PlugIns/AstraBroadcastExtension.appex` is embedded in the app bundle.

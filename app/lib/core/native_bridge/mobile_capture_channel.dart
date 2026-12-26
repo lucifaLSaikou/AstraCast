@@ -52,4 +52,29 @@ class MobileCaptureChannel {
       await _channel.invokeMethod<void>('stopScreenCapture');
     } catch (_) {}
   }
+
+  /// Requests OS notification permission on Android 13+ / iOS so duel stage alerts display.
+  static Future<bool> requestNotificationPermission() async {
+    if (!Platform.isAndroid && !Platform.isIOS) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('requestNotificationPermission');
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Posts a high-priority heads-up duel stage notification on Android / iOS.
+  static Future<void> showDuelNotice({
+    required String title,
+    required String body,
+  }) async {
+    if (!Platform.isAndroid && !Platform.isIOS) return;
+    try {
+      await _channel.invokeMethod<void>('showDuelNotice', {
+        'title': title,
+        'body': body,
+      });
+    } catch (_) {}
+  }
 }

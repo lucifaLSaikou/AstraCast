@@ -48,8 +48,8 @@ _ = plist_ref
 
 ext_target.add_file_references([sample_ref])
 
-# Link Apple hardware capture & encoding system frameworks
-%w[ReplayKit VideoToolbox CoreMedia CoreVideo ImageIO].each do |fw|
+# Link Apple hardware capture, encoding & local duel alert frameworks
+%w[ReplayKit VideoToolbox CoreMedia CoreVideo ImageIO UserNotifications].each do |fw|
   ext_target.add_system_framework(fw)
 end
 

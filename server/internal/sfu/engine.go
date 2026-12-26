@@ -262,6 +262,9 @@ func (s *Stream) ensureSyncTracksLocked() {
 		if err == nil {
 			s.syncSampleTrack = t
 			s.samplePacer = newDelayedSamplePacer(s.ID, t, s.RequestKeyframe, s.syncDelay)
+			if len(s.cachedKeyframe) > 0 {
+				s.samplePacer.SeedKeyframe(s.cachedKeyframe)
+			}
 		}
 	}
 	if s.rtpTrack != nil && s.syncRtpTrack == nil && s.videoCodecCap.MimeType != "" {
@@ -444,8 +447,8 @@ func (s *Stream) WriteNativeFrame(frame ingest.EncodedFrame) {
 	}
 }
 
-// ReplayCachedKeyframe writes the most recent Annex-B IDR frame to native sampleTrack
-// so late-joining viewers get an instant picture even if an iOS screen is completely static.
+// ReplayCachedKeyframe writes the most recent Annex-B IDR frame to both direct and sync sampleTracks
+// so late-joining viewers (including Flutter Duel Spectator Mode) get an instant picture even on static screens.
 func (s *Stream) ReplayCachedKeyframe() {
 	s.mu.RLock()
 	if s.closed || s.sampleTrack == nil || len(s.cachedKeyframe) == 0 {
@@ -455,6 +458,7 @@ func (s *Stream) ReplayCachedKeyframe() {
 	kf := make([]byte, len(s.cachedKeyframe))
 	copy(kf, s.cachedKeyframe)
 	track := s.sampleTrack
+	syncTrack := s.syncSampleTrack
 	sp := s.samplePacer
 	s.mu.RUnlock()
 
@@ -463,7 +467,13 @@ func (s *Stream) ReplayCachedKeyframe() {
 		Duration: time.Second / 30,
 	})
 	if sp != nil {
+		sp.SeedKeyframe(kf)
 		sp.ReplayLastKeyframe()
+	} else if syncTrack != nil {
+		_ = syncTrack.WriteSample(media.Sample{
+			Data:     kf,
+			Duration: time.Second / 30,
+		})
 	}
 }
 
@@ -779,6 +789,15 @@ func (e *Engine) CreateSubscriberOfferWithSync(
 			// Immediately trigger an IDR keyframe and replay any cached native IDR for sub-200ms first frame!
 			s.ReplayCachedKeyframe()
 			s.RequestKeyframe()
+			// Second safety replay 600ms later so Windows flutter_webrtc decoders that finish surface init
+			// slightly after ICE Connected never freeze waiting for the next GOP!
+			go func() {
+				time.Sleep(600 * time.Millisecond)
+				if pc.ConnectionState() == webrtc.PeerConnectionStateConnected {
+					s.ReplayCachedKeyframe()
+					s.RequestKeyframe()
+				}
+			}()
 		} else if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
 			s.RemoveSubscriber(viewerPeerID)
 		}

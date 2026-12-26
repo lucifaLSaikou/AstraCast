@@ -3,6 +3,7 @@ package ingest
 import (
 	"bufio"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,10 +17,12 @@ const (
 	FrameMagic       uint32 = 0x41535452 // "ASTR"
 	FrameHeaderSize         = 16
 	MaxFrameSize            = 8 * 1024 * 1024 // 8 MB safety cap per frame
+	MaxNoticeBytes          = 4096
 	FlagKeyframe     uint8  = 1 << 0
 	FlagCodecConfig  uint8  = 1 << 1
 	CtrlReqKeyframe  byte   = 'K'
 	CtrlSetBitrate   byte   = 'B'
+	CtrlNotice       byte   = 'N' // [CtrlNotice][uint16 LE len][utf8 json {"title","body"}]
 	handshakeTimeout        = 10 * time.Second
 )
 
@@ -40,8 +43,9 @@ type Session struct {
 	OnFrame   func(frame EncodedFrame)
 	OnClose   func()
 
-	mu   sync.Mutex
-	conn net.Conn
+	mu      sync.Mutex
+	writeMu sync.Mutex
+	conn    net.Conn
 }
 
 // IsConnected reports whether an active ingest TCP client is currently attached.
@@ -52,13 +56,15 @@ func (s *Session) IsConnected() bool {
 	return connected
 }
 
-// RequestKeyframe sends a 1-byte 'K' command back to the native C++ hardware encoder.
+// RequestKeyframe sends a 1-byte 'K' command back to the native hardware encoder.
 func (s *Session) RequestKeyframe() {
 	s.mu.Lock()
 	c := s.conn
 	s.mu.Unlock()
 	if c != nil {
+		s.writeMu.Lock()
 		_, _ = c.Write([]byte{CtrlReqKeyframe})
+		s.writeMu.Unlock()
 	}
 }
 
@@ -71,8 +77,67 @@ func (s *Session) SuggestBitrateKbps(kbps uint32) {
 		var buf [5]byte
 		buf[0] = CtrlSetBitrate
 		binary.LittleEndian.PutUint32(buf[1:5], kbps)
+		s.writeMu.Lock()
 		_, _ = c.Write(buf[:])
+		s.writeMu.Unlock()
 	}
+}
+
+// SendNotice sends a framed reverse notification ('N' + uint16 LE len + UTF-8 JSON {"title","body"})
+// to iOS ReplayKit extensions so players see native banners even while the Flutter app is backgrounded.
+func (s *Session) SendNotice(title, body string) error {
+	s.mu.Lock()
+	c := s.conn
+	s.mu.Unlock()
+	if c == nil {
+		return net.ErrClosed
+	}
+
+	payload, err := json.Marshal(struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+	}{
+		Title: title,
+		Body:  body,
+	})
+	if err != nil {
+		return err
+	}
+	if len(payload) > MaxNoticeBytes {
+		runes := []rune(body)
+		for len(payload) > MaxNoticeBytes && len(runes) > 0 {
+			cut := len(runes) * 3 / 4
+			if cut == len(runes) {
+				cut--
+			}
+			runes = runes[:cut]
+			payload, err = json.Marshal(struct {
+				Title string `json:"title"`
+				Body  string `json:"body"`
+			}{
+				Title: title,
+				Body:  string(runes),
+			})
+			if err != nil {
+				return err
+			}
+		}
+		if len(payload) > MaxNoticeBytes {
+			return fmt.Errorf("notice payload exceeds %d bytes", MaxNoticeBytes)
+		}
+	}
+
+	frame := make([]byte, 3+len(payload))
+	frame[0] = CtrlNotice
+	binary.LittleEndian.PutUint16(frame[1:3], uint16(len(payload)))
+	copy(frame[3:], payload)
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_ = c.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+	defer func() { _ = c.SetWriteDeadline(time.Time{}) }()
+	_, err = c.Write(frame)
+	return err
 }
 
 // Close closes the underlying ingest socket if connected.

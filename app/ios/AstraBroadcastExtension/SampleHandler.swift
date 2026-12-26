@@ -3,7 +3,13 @@ import CoreVideo
 import Foundation
 import ImageIO
 import ReplayKit
+import UserNotifications
 import VideoToolbox
+
+private struct NoticePayload: Decodable {
+  let title: String
+  let body: String
+}
 
 private struct BroadcastConfig: Decodable {
   let host: String
@@ -654,25 +660,51 @@ final class SampleHandler: RPBroadcastSampleHandler {
         if cmd == 0x4B { // 'K' = Force IDR Keyframe
           self.requestKeyframe()
         } else if cmd == 0x42 { // 'B' + uint32 LE kbps = Adaptive Bitrate Hint
-          var buf = [UInt8](repeating: 0, count: 4)
-          var got = 0
-          while got < 4 {
-            let r = Darwin.recv(fd, &buf[got], 4 - got, 0)
-            if r <= 0 {
-              if r < 0 && errno == EINTR { continue }
-              return
-            }
-            got += r
-          }
+          guard let buf = self.readExact(fd: fd, count: 4) else { return }
           let kbps = Int(UInt32(buf[0]) | (UInt32(buf[1]) << 8) | (UInt32(buf[2]) << 16) | (UInt32(buf[3]) << 24))
           self.pipelineQueue.async { [weak self] in
             guard let self = self, let sess = self.compressionSession else { return }
             self.currentBitrateKbps = max(600, min(self.config?.bitrateKbps ?? 12000, kbps))
             self.applyEncoderBitrate(sess, kbps: self.currentBitrateKbps)
           }
+        } else if cmd == 0x4E { // 'N' + uint16 LE len + UTF-8 JSON {"title","body"} = Duel Stage Banner
+          guard let hdr = self.readExact(fd: fd, count: 2) else { return }
+          let jsonLen = Int(UInt16(hdr[0]) | (UInt16(hdr[1]) << 8))
+          guard jsonLen > 0 && jsonLen <= 4096 else { continue }
+          guard let jsonBytes = self.readExact(fd: fd, count: jsonLen) else { return }
+          if let notice = try? JSONDecoder().decode(NoticePayload.self, from: Data(jsonBytes)) {
+            self.postDuelStageNotification(title: notice.title, body: notice.body)
+          }
         }
       }
     }
+  }
+
+  private func readExact(fd: Int32, count: Int) -> [UInt8]? {
+    var buf = [UInt8](repeating: 0, count: count)
+    var got = 0
+    while got < count {
+      let r = Darwin.recv(fd, &buf[got], count - got, 0)
+      if r <= 0 {
+        if r < 0 && errno == EINTR { continue }
+        return nil
+      }
+      got += r
+    }
+    return buf
+  }
+
+  private func postDuelStageNotification(title: String, body: String) {
+    let content = UNMutableNotificationContent()
+    content.title = title
+    content.body = body
+    content.sound = .default
+    let req = UNNotificationRequest(
+      identifier: "astracast.duel.\(UUID().uuidString)",
+      content: content,
+      trigger: nil
+    )
+    UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
   }
 
   private func openTcpSocket(host: String, port: Int, timeoutMs: Int32) -> (fd: Int32, err: Int32) {

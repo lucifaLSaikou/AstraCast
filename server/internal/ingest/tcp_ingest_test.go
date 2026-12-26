@@ -2,6 +2,8 @@ package ingest
 
 import (
 	"encoding/binary"
+	"encoding/json"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -81,5 +83,37 @@ func TestTCPIngestRoundTripAndKeyframeSignal(t *testing.T) {
 	}
 	if ctrl[0] != CtrlReqKeyframe {
 		t.Fatalf("expected ctrl byte %q, got %q", CtrlReqKeyframe, ctrl[0])
+	}
+
+	// Verify reverse notification frame ('N' + uint16 LE len + JSON)
+	wantTitle := "第 1 曲已结算"
+	wantBody := "排名 #1 · 达成率 100.5123%"
+	if err := sess.SendNotice(wantTitle, wantBody); err != nil {
+		t.Fatalf("SendNotice failed: %v", err)
+	}
+	var nhdr [3]byte
+	if _, err := io.ReadFull(conn, nhdr[:]); err != nil {
+		t.Fatalf("failed to read notice header: %v", err)
+	}
+	if nhdr[0] != CtrlNotice {
+		t.Fatalf("expected ctrl byte %q, got %q", CtrlNotice, nhdr[0])
+	}
+	nlen := int(binary.LittleEndian.Uint16(nhdr[1:3]))
+	if nlen <= 0 || nlen > MaxNoticeBytes {
+		t.Fatalf("unexpected notice length: %d", nlen)
+	}
+	nbuf := make([]byte, nlen)
+	if _, err := io.ReadFull(conn, nbuf); err != nil {
+		t.Fatalf("failed to read notice payload: %v", err)
+	}
+	var gotNotice struct {
+		Title string `json:"title"`
+		Body  string `json:"body"`
+	}
+	if err := json.Unmarshal(nbuf, &gotNotice); err != nil {
+		t.Fatalf("failed to unmarshal notice JSON: %v", err)
+	}
+	if gotNotice.Title != wantTitle || gotNotice.Body != wantBody {
+		t.Fatalf("notice mismatch: got %+v, want title=%q body=%q", gotNotice, wantTitle, wantBody)
 	}
 }

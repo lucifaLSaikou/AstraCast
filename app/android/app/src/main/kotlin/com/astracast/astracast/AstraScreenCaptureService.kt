@@ -21,9 +21,63 @@ class AstraScreenCaptureService : Service() {
     companion object {
         private const val TAG = "AstraCaptureService"
         private const val CHANNEL_ID = "astracast_screen_capture"
+        private const val ALERT_CHANNEL_ID = "astracast_duel_alerts"
         private const val NOTIFICATION_ID = 47788
+        private const val ALERT_NOTIFICATION_BASE_ID = 47790
+        private var alertSeq = 0
         const val EXTRA_TITLE = "title"
         const val EXTRA_DESC = "description"
+
+        fun postDuelAlert(context: Context, title: String, body: String) {
+            try {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val ch = NotificationChannel(
+                        ALERT_CHANNEL_ID,
+                        "AstroDX 对决阶段提醒",
+                        NotificationManager.IMPORTANCE_HIGH
+                    ).apply {
+                        description = "结算排名、下一局就绪与推流异常实时提醒"
+                        enableVibration(true)
+                        lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                    }
+                    nm.createNotificationChannel(ch)
+                }
+
+                val openIntent = Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pi = PendingIntent.getActivity(context, 1, openIntent, piFlags)
+
+                val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Notification.Builder(context, ALERT_CHANNEL_ID)
+                } else {
+                    @Suppress("DEPRECATION")
+                    Notification.Builder(context).setPriority(Notification.PRIORITY_HIGH)
+                }
+
+                val notif = builder
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(Notification.BigTextStyle().bigText(body))
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .build()
+
+                val nid = ALERT_NOTIFICATION_BASE_ID + ((alertSeq++) % 4)
+                nm.notify(nid, notif)
+            } catch (se: SecurityException) {
+                Log.w(TAG, "POST_NOTIFICATIONS denied; skipping duel alert", se)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed posting duel alert", e)
+            }
+        }
 
         @Volatile
         private var pendingReadyCallback: ((Boolean, String?) -> Unit)? = null

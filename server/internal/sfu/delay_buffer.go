@@ -18,7 +18,7 @@ import (
 const (
 	MaxSyncDelayMs       = 12000
 	maxDelayWindow       = 13 * time.Second
-	maxDelayBufferBytes  = 24 * 1024 * 1024 // 24 MB hard cap per stream
+	maxDelayBufferBytes  = 48 * 1024 * 1024 // 48 MB hard cap per stream (supports 1080p60 @ 15Mbps x 12s)
 	syncPacerTick        = 5 * time.Millisecond
 	fastForwardThreshold = 320 * time.Millisecond
 )
@@ -104,6 +104,11 @@ func (p *delayedRTPPacer) SetDelay(d time.Duration) {
 	p.mu.Lock()
 	prev := p.targetDelay
 	p.targetDelay = clamped
+	if clamped != prev {
+		// Re-anchor RTP timestamps smoothly upon resuming after a pause or jump so
+		// client WebRTC jitter buffers (especially flutter_webrtc) never freeze!
+		p.tsOffsetInit = false
+	}
 	if clamped < prev && prev-clamped >= fastForwardThreshold && p.isVideo {
 		p.needKeyframe = true
 	}
@@ -480,6 +485,18 @@ func (p *delayedSamplePacer) Push(data []byte, frame ingest.EncodedFrame) {
 	if immediate {
 		p.signal()
 	}
+}
+
+func (p *delayedSamplePacer) SeedKeyframe(kf []byte) {
+	if len(kf) == 0 {
+		return
+	}
+	p.mu.Lock()
+	if !p.closed && len(p.lastKF) == 0 {
+		p.lastKF = make([]byte, len(kf))
+		copy(p.lastKF, kf)
+	}
+	p.mu.Unlock()
 }
 
 func (p *delayedSamplePacer) ReplayLastKeyframe() {

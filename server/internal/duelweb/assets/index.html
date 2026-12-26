@@ -68,6 +68,9 @@
             </div>
         </header>
 
+        <!-- 阶段指引浮动胶囊（对局准备 / 结算排名 / 下一局就绪 / 画面重连） -->
+        <div class="stage-notice-pill" id="stageNoticePill"></div>
+
         <!-- ========== 场景 1：个人对决画面（每位玩家窗口正下方独立得分条） ========== -->
         <section class="scene-layer" id="sceneGameplay">
             <div class="duel-grid count-2" id="duelGrid">
@@ -106,8 +109,8 @@
             </footer>
         </section>
 
-        <!-- ========== 场景 2：结算页面最终排名与判定详情 ========== -->
-        <section class="scene-layer hidden" id="sceneResults">
+        <!-- ========== 场景 2：结算页面最终排名与判定详情（5秒自动展示） ========== -->
+        <section class="scene-layer" id="sceneResults">
             <div class="results-hero">
                 <div class="np-bg-blur" id="resHeroBg"></div>
                 <div class="results-hero-left">
@@ -118,7 +121,13 @@
                         <div class="results-hero-sub" id="resHeroSub">等待识别各位选手结算页面成绩与判定详情...</div>
                     </div>
                 </div>
-                <div class="np-diff-pill hidden" id="resHeroDiff">Master 14.6</div>
+                <div class="results-hero-right">
+                    <div class="results-countdown-pill hidden" id="resultsCountdownPill">
+                        <span id="resultsCountdownText">5s 后自动返回对决舞台</span>
+                        <div class="results-countdown-track"><div class="results-countdown-fill" id="resultsCountdownFill"></div></div>
+                    </div>
+                    <div class="np-diff-pill hidden" id="resHeroDiff">Master 14.6</div>
+                </div>
             </div>
 
             <div class="results-board" id="resultsBoard">
@@ -129,29 +138,43 @@
     </div>
 </div>
 
-<!-- 浏览器音频解锁按钮 -->
+<!-- 浏览器音频解锁按钮（OBS 源自动隐藏） -->
 <button class="audio-unlock-pill hidden" id="audioUnlockBtn" onclick="DuelStage.unlockAudio()">
     🔇 点击启用对决同步音频
 </button>
 
-<!-- 房主/导播悬浮控制条（OBS 源 ?mode=obs 自动隐藏） -->
+<!-- 极简控制条（OBS 源 ?mode=obs 自动隐藏；全流程自动运行，人工仅在异常时打开故障调试） -->
 <div class="director-dock" id="directorDock">
-    <div class="dock-status" id="dockStatus">● 连接中</div>
+    <div class="dock-status" id="dockStatus">● 全自动引擎就绪</div>
     <div class="dock-sep"></div>
-    <button class="dock-btn active" id="btnScenePlay" onclick="DuelStage.setPhase('GAMEPLAY')">🎮 对决画面</button>
-    <button class="dock-btn btn-gold" id="btnSceneResults" onclick="DuelStage.setPhase('RESULTS')">🏆 结算排名</button>
-    <div class="dock-sep"></div>
-    <button class="dock-btn btn-sync" id="btnAutoSync" onclick="DuelStage.runAutoSync()">⚡ 自动画面同步 (±10s)</button>
-    <button class="dock-btn" onclick="DuelStage.resetDelays()" title="将所有选手的 SFU 延迟清零">↺ 延迟归零</button>
-    <div class="dock-sep"></div>
-    <button class="dock-btn active" id="btnToggleVision" onclick="DuelStage.toggleVision()">🤖 AI识曲/识分/结算: 开</button>
-    <button class="dock-btn" onclick="DuelStage.openCatalogModal()">🎵 手动选曲</button>
-    <label class="dock-btn" style="cursor:pointer;margin:0" title="上传 AstroDX 入场/游玩/结算截图立即验证识别与排名渲染">
-        🧪 截图测试
-        <input type="file" id="testImgInput" accept="image/*" style="display:none" onchange="DuelStage.handleTestImageUpload(this)">
-    </label>
-    <button class="dock-btn" onclick="DuelStage.startNewRound()">✨ 新一局</button>
-    <button class="dock-btn" onclick="DuelStage.copyObsUrl()">📋 复制 OBS 源</button>
+    <button class="dock-btn btn-sync" onclick="DuelStage.copyObsUrl()">📋 复制 OBS 浏览器源 (一体化全自动)</button>
+    <button class="dock-btn" id="btnOpenDebug" onclick="DuelStage.openDebugModal()">⚙ 故障调试</button>
+</div>
+
+<!-- 故障调试弹窗（默认折叠，仅在出现异常时人工干预） -->
+<div class="modal-backdrop hidden" id="debugModal" onclick="if(event.target===this) DuelStage.closeDebugModal()">
+    <div class="modal-card modal-card-sm">
+        <div class="modal-head">
+            <h3>⚙ 异常应急调试工具</h3>
+            <button class="dock-btn" onclick="DuelStage.closeDebugModal()">✕ 关闭</button>
+        </div>
+        <div class="modal-body">
+            <div class="debug-hint">正常对决全程自动完成（入场识曲 → 画面自动同步 → 14Hz 实时识分 → 全员完曲自动渲染 5 秒排名后返回）。仅当识别或同步出现偏差时使用以下应急按钮：</div>
+            <div class="debug-grid">
+                <button class="dock-btn btn-sync" id="btnAutoSync" onclick="DuelStage.runAutoSync(false)">⚡ 立即重新同步画面 (±10s)</button>
+                <button class="dock-btn" onclick="DuelStage.resetDelays()">↺ 画面延迟全部归零</button>
+                <button class="dock-btn" id="btnToggleNudge" onclick="DuelStage.toggleDebugMode()">🎚 显示/隐藏单路延迟微调条</button>
+                <button class="dock-btn" onclick="DuelStage.closeDebugModal(); DuelStage.openCatalogModal()">🎵 手动选曲覆盖</button>
+                <button class="dock-btn" id="btnScenePlay" onclick="DuelStage.setPhase('GAMEPLAY'); DuelStage.closeDebugModal()">🎮 强制切回对决画面</button>
+                <button class="dock-btn btn-gold" id="btnSceneResults" onclick="DuelStage.setPhase('RESULTS'); DuelStage.closeDebugModal()">🏆 强制切至排名页</button>
+                <button class="dock-btn" onclick="DuelStage.startNewRound(); DuelStage.closeDebugModal()">✨ 手动重置新一局</button>
+                <label class="dock-btn" style="cursor:pointer;margin:0;text-align:center">
+                    🧪 上传截图诊断识别
+                    <input type="file" id="testImgInput" accept="image/*" style="display:none" onchange="DuelStage.handleTestImageUpload(this)">
+                </label>
+            </div>
+        </div>
+    </div>
 </div>
 
 <!-- 官方 1,513 首 [DX]/[ST] 谱面库快速搜曲弹窗 -->

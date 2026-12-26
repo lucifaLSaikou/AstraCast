@@ -234,6 +234,7 @@ class DuelPlayerLive {
     required this.deltaFrom101,
     this.delayMs = 0,
     this.screenState = '',
+    this.streamStatus = '',
   });
 
   final String streamId;
@@ -242,6 +243,7 @@ class DuelPlayerLive {
   final double deltaFrom101;
   final int delayMs;
   final String screenState;
+  final String streamStatus;
 
   factory DuelPlayerLive.fromJson(Map<String, dynamic> json) {
     return DuelPlayerLive(
@@ -251,6 +253,39 @@ class DuelPlayerLive {
       deltaFrom101: (json['deltaFrom101'] as num?)?.toDouble() ?? 0.0,
       delayMs: (json['delayMs'] as num?)?.toInt() ?? 0,
       screenState: json['screenState'] as String? ?? '',
+      streamStatus: json['streamStatus'] as String? ?? '',
+    );
+  }
+}
+
+class DuelStageNotice {
+  const DuelStageNotice({
+    required this.stage,
+    required this.title,
+    required this.body,
+    this.targetPeerId = '',
+    this.targetStreamId = '',
+    this.roundNumber = 0,
+    this.timestampMs = 0,
+  });
+
+  final String stage; // READY_TO_START | PLAYER_SETTLED | RESULTS_READY | NEXT_ROUND_READY | STREAM_STALLED
+  final String title;
+  final String body;
+  final String targetPeerId;
+  final String targetStreamId;
+  final int roundNumber;
+  final int timestampMs;
+
+  factory DuelStageNotice.fromJson(Map<String, dynamic> json) {
+    return DuelStageNotice(
+      stage: (json['stage'] as String? ?? '').toUpperCase(),
+      title: json['title'] as String? ?? '',
+      body: json['body'] as String? ?? '',
+      targetPeerId: json['targetPeerId'] as String? ?? '',
+      targetStreamId: json['targetStreamId'] as String? ?? '',
+      roundNumber: (json['roundNumber'] as num?)?.toInt() ?? 0,
+      timestampMs: (json['timestampMs'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -311,11 +346,13 @@ class DuelState {
     this.song,
     this.livePlayers = const {},
     this.results = const {},
+    this.resultsUntilMs = 0,
     this.syncEnabled = true,
     this.streamDelaysMs = const {},
     this.audioFocusId = '',
     this.audioMode = 'SINGLE_FOCUS',
     this.hostRendererOn = false,
+    this.hostRendererPeerId = '',
     this.roundNumber = 1,
   });
 
@@ -323,11 +360,13 @@ class DuelState {
   final DuelSongInfo? song;
   final Map<String, DuelPlayerLive> livePlayers;
   final Map<String, DuelPlayerResult> results;
+  final int resultsUntilMs;
   final bool syncEnabled;
   final Map<String, int> streamDelaysMs;
   final String audioFocusId;
   final String audioMode;
   final bool hostRendererOn;
+  final String hostRendererPeerId;
   final int roundNumber;
 
   factory DuelState.fromJson(Map<String, dynamic> json) {
@@ -356,11 +395,13 @@ class DuelState {
       song: rawSong is Map<String, dynamic> ? DuelSongInfo.fromJson(rawSong) : null,
       livePlayers: liveMap,
       results: resMap,
+      resultsUntilMs: (json['resultsUntilMs'] as num?)?.toInt() ?? 0,
       syncEnabled: json['syncEnabled'] as bool? ?? true,
       streamDelaysMs: delayMap,
       audioFocusId: json['audioFocusId'] as String? ?? '',
       audioMode: json['audioMode'] as String? ?? 'SINGLE_FOCUS',
       hostRendererOn: json['hostRendererOn'] as bool? ?? false,
+      hostRendererPeerId: json['hostRendererPeerId'] as String? ?? '',
       roundNumber: (json['roundNumber'] as num?)?.toInt() ?? 1,
     );
   }

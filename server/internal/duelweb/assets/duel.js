@@ -38,22 +38,53 @@ const DuelStage = {
         song: null,
         livePlayers: {},
         results: {},
+        resultsUntilMs: 0,
         syncEnabled: true,
         streamDelaysMs: {},
         audioFocusId: '',
         audioMode: 'SINGLE_FOCUS',
+        hostRendererOn: false,
+        hostRendererPeerId: '',
         roundNumber: 1
     },
 
+    isActiveEngine: false,
+    autoElectTimer: null,
+    debugMode: false,
     visionEnabled: true,
     lastLivePushTs: 0,
-    autoSyncedRound: 0,
+    livePushTimer: null,
+    dirtyLiveStreams: new Set(),
+
+    // Auto-sync multi-stage state machine
+    autoSyncRound: 0,
+    autoSyncAttempt: 0,
+    autoSyncTimer: null,
+    autoSyncRefined: false,
+    syncInFlight: false,
+
+    // Auto 5s settlement ranking showcase timers
+    SHOWCASE_MS: 5000,
+    PARTIAL_FALLBACK_MS: 12000,
+    resultsCountdownTimer: null,
+    resultsAutoReturnTimer: null,
+    partialResultFallbackTimer: null,
     toastTimer: null,
+    stageNoticeTimer: null,
+
+    // Multi-player redundancy, health overlays & stage notice dedupe
+    currentSongMeta: null,
+    lastSongBannerKey: '',
+    ghostStreams: new Map(), // streamId -> { info, droppedAtMs, timer }
+    streamHealthReasons: new Map(), // streamId -> 'VIDEO_LOST' | 'VIDEO_FROZEN' | 'SCORE_LOST' | ''
+    readyNoticeSentForCount: 0,
 
     async init() {
         const params = new URLSearchParams(window.location.search);
         this.mode = (params.get('mode') || 'director').toLowerCase();
-        this.role = (params.get('role') || (this.mode === 'obs' ? 'viewer' : 'host')).toLowerCase();
+        // OBS single browser source defaults to `auto` so it can seamlessly drive full-auto
+        // AI recognition + sync + 5s ranking when no external director tab is open!
+        this.role = (params.get('role') || (this.mode === 'obs' ? 'auto' : 'host')).toLowerCase();
         this.roomCode = (params.get('room') || '').trim().toUpperCase();
         this.password = params.get('pass') || '';
 
@@ -71,10 +102,19 @@ const DuelStage = {
 
         this.visionEngine = new AstraDuelVision.DuelVisionEngine({
             getStreams: () => this.collectStreamSources(),
+            getAllStreamEntries: () => this._collectAllStreamEntries(),
+            hasOfficialSong: () => Boolean(
+                this.duelState.song &&
+                this.duelState.song.title &&
+                this.duelState.song.chartType !== 'CUSTOM' &&
+                !String(this.duelState.song.chartId || '').startsWith('CUSTOM')
+            ),
+            getCurrentSongMeta: () => this.currentSongMeta,
             onSongDetected: (song, playerName) => this.handleSongDetected(song, playerName),
             onLiveScore: (sid, playerName, info) => this.handleLiveScore(sid, playerName, info),
             onResultDetected: (sid, playerName, res) => this.handleResultDetected(sid, playerName, res),
             onScreenState: (sid, state, playStartMs) => this.handleScreenState(sid, state, playStartMs),
+            onStreamHealth: (sid, status, reason) => this.handleStreamHealth(sid, status, reason),
             onStatus: (st, msg) => {
                 const el = document.getElementById('dockStatus');
                 if (el && (st === 'ready' || st === 'error')) el.textContent = `● ${msg}`;
@@ -87,7 +127,8 @@ const DuelStage = {
         if (cntSpan) cntSpan.textContent = String(count);
 
         if (!this.roomCode) {
-            document.getElementById('dockStatus').textContent = '● 演示/测试模式（URL 传入 ?room=房间码 即可实时接入）';
+            const ds = document.getElementById('dockStatus');
+            if (ds) ds.textContent = '● 演示/测试模式（URL 传入 ?room=房间码 即可实时接入）';
             document.getElementById('hdrRoomCode').textContent = 'DEMO';
         } else {
             document.getElementById('hdrRoomCode').textContent = this.roomCode;
@@ -95,15 +136,47 @@ const DuelStage = {
         }
 
         if (this.role === 'host' && this.visionEnabled) {
-            this.visionEngine.start().catch(() => {});
+            this.activateAiEngine();
         }
 
         this.startVuLoop();
+        this.startResultsCountdownLoop();
         if (this.mode === 'obs') {
             this.audioEngine.resume().catch(() => {});
         } else {
             this.refreshAudioUnlockBtn();
         }
+    },
+
+    activateAiEngine() {
+        if (this.isActiveEngine) return;
+        this.isActiveEngine = true;
+        this.visionEngine.start().catch(() => {});
+        if (this.roomClient && this.roomClient.ws && this.roomClient.ws.readyState === WebSocket.OPEN) {
+            this.roomClient.sendDuelUpdate({ hostRendererOn: true });
+        }
+        const ds = document.getElementById('dockStatus');
+        if (ds) ds.textContent = '● 全自动 AI 识别与同步运行中';
+    },
+
+    maybeElectAutoEngine() {
+        if (this.role !== 'auto' || this.isActiveEngine || !this.roomClient) return;
+        if (this.duelState.hostRendererOn && this.duelState.hostRendererPeerId &&
+            this.duelState.hostRendererPeerId !== this.roomClient.peerId) {
+            return; // Another host renderer is already active in this room
+        }
+        if (this.autoElectTimer) return;
+        const jitter = 550 + Math.floor(Math.random() * 550);
+        this.autoElectTimer = setTimeout(() => {
+            this.autoElectTimer = null;
+            if (this.role !== 'auto' || this.isActiveEngine) return;
+            const otherActive = this.duelState.hostRendererOn &&
+                this.duelState.hostRendererPeerId &&
+                this.duelState.hostRendererPeerId !== this.roomClient?.peerId;
+            if (!otherActive) {
+                this.activateAiEngine();
+            }
+        }, jitter);
     },
 
     fitScale() {
@@ -129,25 +202,57 @@ const DuelStage = {
         this.roomClient = new AstraDuelRTC.DuelRoomClient({
             roomCode: this.roomCode,
             password: this.password,
-            displayName: this.role === 'host' ? 'AstroDX 导播渲染引擎' : 'AstroDX 观战端',
+            displayName: this.mode === 'obs' ? 'OBS 直播舞台引擎' : 'AstroDX 导播渲染引擎',
             platform: 'web',
             synced: true, // Always subscribe to Go SFU synchronized delay-buffered tracks!
             onStatus: (st, msg) => {
-                document.getElementById('dockStatus').textContent = `● ${msg}`;
-                if (st === 'connected' && this.role === 'host') {
-                    this.roomClient.sendDuelUpdate({ hostRendererOn: true });
+                const ds = document.getElementById('dockStatus');
+                if (ds) ds.textContent = `● ${msg}`;
+                if (st === 'connected') {
+                    if (this.isActiveEngine) {
+                        this.roomClient.sendDuelUpdate({ hostRendererOn: true });
+                    } else if (this.role === 'auto') {
+                        this.maybeElectAutoEngine();
+                    }
                 }
             },
             onRoomState: (snap) => {
                 this.roomSnapshot = snap;
                 this.streams = snap.streams || [];
+                // Clear ghost placeholder if a stream or same player reconnected
+                for (const st of this.streams) {
+                    if (this.ghostStreams.has(st.streamId)) {
+                        this._clearGhostStream(st.streamId);
+                    }
+                    for (const [gid, g] of Array.from(this.ghostStreams.entries())) {
+                        if (g.info?.publisherId && st.publisherId && g.info.publisherId === st.publisherId) {
+                            this._clearGhostStream(gid);
+                        }
+                    }
+                }
                 document.getElementById('hdrRoomName').textContent = snap.roomName || 'AstroDX 对决房';
                 document.getElementById('hdrRoomCode').textContent = snap.roomCode || this.roomCode;
+                if (this.role === 'auto' && !this.isActiveEngine) {
+                    this.maybeElectAutoEngine();
+                }
                 this.renderAll();
+                this._maybeEmitReadyToStartNotice();
             },
             onDuelState: (state) => {
                 this.mergeRemoteDuelState(state);
+                if (this.role === 'auto' && !this.isActiveEngine) {
+                    this.maybeElectAutoEngine();
+                }
                 this.renderAll();
+            },
+            onDuelCommand: (cmd) => {
+                if (!this.isActiveEngine || !cmd) return;
+                if (cmd.action === 'auto_sync') {
+                    this.runAutoSync(false);
+                }
+            },
+            onDuelNotice: (notice) => {
+                if (notice) this.showStageNotice(notice);
             },
             onStreamMedia: (streamInfo, mediaStream) => {
                 this.mediaStreams.set(streamInfo.streamId, mediaStream);
@@ -158,8 +263,16 @@ const DuelStage = {
                 this.renderGrid();
             },
             onStreamRemoved: (streamId) => {
+                const prevInfo = this.streams.find(s => s.streamId === streamId)
+                    || this.roomSnapshot?.streams?.find(s => s.streamId === streamId);
+                const lp = (this.duelState.livePlayers || {})[streamId];
+                const wasMidGame = (this.duelState.phase === 'GAMEPLAY') && lp && (lp.screenState === 'PLAYING' || lp.rate > 0);
                 this.mediaStreams.delete(streamId);
                 this.audioEngine.detachStream(streamId);
+                this.visionEngine?.visualSync?.removeStream(streamId);
+                if (wasMidGame && prevInfo) {
+                    this._keepGhostStream(streamId, prevInfo);
+                }
                 this.renderGrid();
             },
             onError: (err) => this.toast('⚠ ' + err, 4000)
@@ -178,8 +291,14 @@ const DuelStage = {
             streamDelaysMs: { ...(remote.streamDelaysMs || {}) }
         };
         if ((remote.roundNumber || 1) !== prevRound) {
-            this.visionEngine.resetRound();
-            this.autoSyncedRound = 0;
+            this.visionEngine.resetRound({ requireLeaveResult: true });
+            this._clearAutoTimers();
+            this._clearAllGhostStreams();
+            this.currentSongMeta = null;
+            this.streamHealthReasons.clear();
+            this.autoSyncRound = 0;
+            this.autoSyncAttempt = 0;
+            this.autoSyncRefined = false;
         }
         this.audioEngine.updateConfig({
             mode: this.duelState.audioMode || 'SINGLE_FOCUS',
@@ -222,19 +341,69 @@ const DuelStage = {
         phaseEl.className = 'status-chip ' + (isRes ? 'results-chip' : '');
         phaseEl.textContent = isRes ? '🏆 结算排名' : '🎮 个人对决中';
 
-        document.getElementById('btnScenePlay').classList.toggle('active', !isRes);
-        document.getElementById('btnSceneResults').classList.toggle('active', isRes);
+        document.getElementById('btnScenePlay')?.classList.toggle('active', !isRes);
+        document.getElementById('btnSceneResults')?.classList.toggle('active', isRes);
     },
 
     renderSceneVisibility() {
         const isRes = (this.duelState.phase || 'GAMEPLAY') === 'RESULTS';
-        document.getElementById('sceneGameplay').classList.toggle('hidden', isRes);
-        document.getElementById('sceneResults').classList.toggle('hidden', !isRes);
+        // Never apply display:none to #sceneGameplay — Chromium permanently freezes <video> frames when hidden!
+        document.getElementById('sceneGameplay')?.classList.toggle('under-results', isRes);
+        document.getElementById('sceneResults')?.classList.toggle('results-visible', isRes);
+    },
+
+    _keepGhostStream(streamId, info) {
+        this._clearGhostStream(streamId);
+        const timer = setTimeout(() => {
+            this._clearGhostStream(streamId);
+            this.renderGrid();
+        }, 25000);
+        this.ghostStreams.set(streamId, { info, droppedAtMs: Date.now(), timer });
+    },
+
+    _clearGhostStream(streamId) {
+        const g = this.ghostStreams.get(streamId);
+        if (g) {
+            if (g.timer) clearTimeout(g.timer);
+            this.ghostStreams.delete(streamId);
+        }
+    },
+
+    _clearAllGhostStreams() {
+        for (const g of this.ghostStreams.values()) {
+            if (g.timer) clearTimeout(g.timer);
+        }
+        this.ghostStreams.clear();
+    },
+
+    _getDisplayStreams() {
+        const activeIds = new Set(this.streams.map(s => s.streamId));
+        const list = this.streams.slice();
+        for (const [gid, g] of this.ghostStreams.entries()) {
+            if (!activeIds.has(gid) && g.info) {
+                list.push({ ...g.info, _isGhost: true });
+            }
+        }
+        return list;
+    },
+
+    _healthOverlayCopy(reason, isGhost) {
+        if (isGhost || reason === 'VIDEO_LOST') {
+            return { title: '正在重连玩家画面...', sub: '连接中断，持续等待信号恢复后自动同步进度' };
+        }
+        if (reason === 'VIDEO_FROZEN') {
+            return { title: '画面暂时卡顿 · 加载中', sub: '已暂停显示冻结帧，恢复后立即同步成绩与进度' };
+        }
+        if (reason === 'SCORE_LOST') {
+            return { title: '正在重新识别成绩...', sub: '暂未检测到达成率数字，后台持续监测中' };
+        }
+        return { title: '正在恢复连接...', sub: '持续监测玩家画面中' };
     },
 
     renderGrid() {
         const grid = document.getElementById('duelGrid');
-        const n = this.streams.length;
+        const displayStreams = this._getDisplayStreams();
+        const n = displayStreams.length;
         if (n === 0) {
             grid.className = 'duel-grid count-1';
             if (!document.getElementById('emptyArena')) {
@@ -255,7 +424,7 @@ const DuelStage = {
         if (empty) empty.remove();
 
         // Remove stale cards
-        const activeIds = new Set(this.streams.map(s => s.streamId));
+        const activeIds = new Set(displayStreams.map(s => s.streamId));
         for (const [sid, el] of this.cardEls.entries()) {
             if (!activeIds.has(sid)) {
                 el.remove();
@@ -263,8 +432,8 @@ const DuelStage = {
             }
         }
 
-        // Compute live ranking across all active players (individual, no teams!)
-        const ranked = this.streams.map(st => {
+        // Compute live ranking across all displayed players (individual, no teams!)
+        const ranked = displayStreams.map(st => {
             const lp = (this.duelState.livePlayers || {})[st.streamId];
             const res = (this.duelState.results || {})[st.streamId];
             const rate = res ? Number(res.achievement) : (lp && lp.rate > 0 ? Number(lp.rate) : null);
@@ -278,7 +447,7 @@ const DuelStage = {
         });
 
         // Create/Update each player's card cleanly without destroying <video> elements!
-        this.streams.forEach((st, idx) => {
+        displayStreams.forEach((st, idx) => {
             const sid = st.streamId;
             const accent = PLAYER_ACCENTS[idx % PLAYER_ACCENTS.length];
             let card = this.cardEls.get(sid);
@@ -293,6 +462,11 @@ const DuelStage = {
                 card.innerHTML = `
                     <div class="pov-video-wrap" onclick="DuelStage.focusAudio('${sid}')">
                         <video class="pov-video" autoplay muted playsinline></video>
+                        <div class="pov-reconnect-overlay">
+                            <div class="cosmic-spinner"></div>
+                            <div class="pov-reconnect-title">正在重连玩家画面...</div>
+                            <div class="pov-reconnect-sub">持续等待信号恢复后自动同步进度</div>
+                        </div>
                         <div class="pov-overlay-top">
                             <div class="pov-overlay-left">
                                 <span class="rank-pill">#-</span>
@@ -333,12 +507,16 @@ const DuelStage = {
                 this.cardEls.set(sid, card);
             }
 
-            // Bind WebRTC media stream
+            // Bind WebRTC media stream (and keep paused elements alive after overlay transitions)
             const videoEl = card.querySelector('.pov-video');
             const ms = this.mediaStreams.get(sid);
-            if (ms && ms.getVideoTracks().length > 0 && videoEl.srcObject !== ms) {
-                videoEl.srcObject = ms;
-                videoEl.play().catch(() => {});
+            if (!st._isGhost && ms && ms.getVideoTracks().length > 0) {
+                if (videoEl.srcObject !== ms) {
+                    videoEl.srcObject = ms;
+                }
+                if (videoEl.paused) {
+                    videoEl.play().catch(() => {});
+                }
             }
 
             // Update score, rank & per-player score bar directly beneath this player's window!
@@ -347,6 +525,18 @@ const DuelStage = {
             const rate = res ? Number(res.achievement) : (lp && lp.rate > 0 ? Number(lp.rate) : null);
             const rank = rankMap.get(sid) || 0;
             const isLeader = rank === 1 && rate !== null;
+
+            // Show frosted cosmic loading overlay whenever stream dropped/froze/lost score during gameplay
+            const isStalled = Boolean(st._isGhost) || (!res && lp && lp.streamStatus === 'RECONNECTING');
+            const overlayEl = card.querySelector('.pov-reconnect-overlay');
+            if (overlayEl) {
+                overlayEl.classList.toggle('active', Boolean(isStalled));
+                if (isStalled) {
+                    const copy = this._healthOverlayCopy(this.streamHealthReasons.get(sid) || '', Boolean(st._isGhost));
+                    overlayEl.querySelector('.pov-reconnect-title').textContent = copy.title;
+                    overlayEl.querySelector('.pov-reconnect-sub').textContent = copy.sub;
+                }
+            }
 
             card.classList.toggle('is-leader', isLeader);
             card.querySelector('.dock-player-name').textContent = st.publisherName || st.title || `选手 ${idx + 1}`;
@@ -489,6 +679,17 @@ const DuelStage = {
         }
 
         document.getElementById('npAudioMode').textContent = this.duelState.audioMode === 'MIX_SYNC' ? '多路同步混音' : '单主声道';
+
+        const songKey = `${song.chartId || ''}|${song.title}|${song.difficulty || ''}|${song.level || ''}`;
+        if (songKey !== this.lastSongBannerKey) {
+            this.lastSongBannerKey = songKey;
+            const bar = document.querySelector('.now-playing-bar');
+            if (bar) {
+                bar.classList.remove('song-swapped');
+                void bar.offsetWidth;
+                bar.classList.add('song-swapped');
+            }
+        }
     },
 
     renderResultsBoard() {
@@ -549,7 +750,7 @@ const DuelStage = {
             const barPct = Math.max(8, Math.min(100, r.achievement >= 94 ? 22 + ((r.achievement - 94) / 7) * 78 : (r.achievement / 94) * 22));
             const badgeCls = r.comboBadge ? 'badge-' + r.comboBadge.toLowerCase().replace('+', '-plus') : '';
             return `
-            <div class="result-row ${rankCls}">
+            <div class="result-row ${rankCls}" style="--row-idx:${i}">
                 <div class="res-rank-col">
                     ${rank === 1 ? '<div class="res-crown">👑</div>' : ''}
                     <div class="res-rank-num">#${rank}</div>
@@ -614,7 +815,131 @@ const DuelStage = {
         return out;
     },
 
+    _collectAllStreamEntries() {
+        const out = [];
+        for (const st of this.streams) {
+            const card = this.cardEls.get(st.streamId);
+            const video = card ? card.querySelector('.pov-video') : null;
+            out.push({ streamId: st.streamId, playerName: st.publisherName || st.title, element: video });
+        }
+        return out;
+    },
+
+    handleStreamHealth(streamId, status, reason) {
+        const st = this.streams.find(s => s.streamId === streamId);
+        const existing = (this.duelState.livePlayers || {})[streamId] || {
+            streamId,
+            playerName: st ? st.publisherName : streamId,
+            rate: 101.0,
+            deltaFrom101: 0,
+            delayMs: (this.duelState.streamDelaysMs || {})[streamId] || 0
+        };
+        existing.streamStatus = status === 'OK' ? 'OK' : 'RECONNECTING';
+        existing.updatedAtMs = Date.now();
+        this.duelState.livePlayers[streamId] = existing;
+        if (status === 'OK') {
+            this.streamHealthReasons.delete(streamId);
+        } else {
+            this.streamHealthReasons.set(streamId, reason || 'VIDEO_FROZEN');
+        }
+        this.renderGrid();
+
+        if (this.isActiveEngine && this.roomClient) {
+            this.dirtyLiveStreams.add(streamId);
+            this._scheduleLiveScoreFlush();
+
+            if (status === 'RECONNECTING') {
+                const copy = this._healthOverlayCopy(reason, false);
+                this.roomClient.sendDuelNotice({
+                    stage: 'STREAM_STALLED',
+                    title: '推流画面或识分异常',
+                    body: `${copy.title} · ${copy.sub}`,
+                    targetStreamId: streamId,
+                    roundNumber: this.duelState.roundNumber || 1,
+                    alsoChat: false
+                });
+            } else if (status === 'OK' && reason === 'RECOVERED') {
+                this.visionEngine?.visualSync?.removeStream(streamId);
+                this.toast(`✅ ${existing.playerName} 画面已恢复，正在自动重新同步进度...`, 3000);
+                if (this.streams.length >= 2 && this.duelState.phase === 'GAMEPLAY') {
+                    this.autoSyncAttempt = 0;
+                    this.autoSyncRefined = false;
+                    this._scheduleAutoSyncAttempt(3200);
+                }
+            }
+        }
+    },
+
+    _maybeEmitReadyToStartNotice() {
+        if (!this.isActiveEngine || !this.roomClient) return;
+        const n = this.streams.length;
+        if (n < 2) {
+            this.readyNoticeSentForCount = 0;
+            return;
+        }
+        if (this.duelState.phase !== 'GAMEPLAY' || (this.duelState.song && this.duelState.song.title)) return;
+        const anyBusy = this.streams.some(s => {
+            const st = this.duelState.livePlayers[s.streamId]?.screenState;
+            return st === 'PLAYING' || st === 'INTRO';
+        });
+        if (anyBusy || this.readyNoticeSentForCount === n) return;
+        this.readyNoticeSentForCount = n;
+        this.roomClient.sendDuelNotice({
+            stage: 'READY_TO_START',
+            title: `选手已就位 (${n}人)`,
+            body: '现在可以选择同一首歌曲进入游戏开始对决！',
+            roundNumber: this.duelState.roundNumber || 1,
+            alsoChat: true
+        });
+    },
+
+    playStageChime(stage) {
+        if (this.mode === 'obs') return;
+        try {
+            const ctx = this.audioEngine?.ctx;
+            if (!ctx || ctx.state !== 'running') return;
+            const now = ctx.currentTime;
+            const notes = stage === 'RESULTS_READY' ? [523.25, 659.25, 783.99]
+                : (stage === 'NEXT_ROUND_READY' ? [587.33, 880.0]
+                    : (stage === 'STREAM_STALLED' ? [329.63, 261.63] : [440.0, 554.37]));
+            notes.forEach((freq, idx) => {
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(freq, now + idx * 0.08);
+                gain.gain.setValueAtTime(0.0001, now + idx * 0.08);
+                gain.gain.exponentialRampToValueAtTime(0.08, now + idx * 0.08 + 0.02);
+                gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.08 + 0.28);
+                osc.connect(gain);
+                gain.connect(ctx.destination);
+                osc.start(now + idx * 0.08);
+                osc.stop(now + idx * 0.08 + 0.30);
+            });
+        } catch (_) {}
+    },
+
+    showStageNotice(notice) {
+        const el = document.getElementById('stageNoticePill');
+        if (!el || !notice) return;
+        const st = String(notice.stage || '').toUpperCase();
+        const text = notice.title && notice.body
+            ? `${notice.title} · ${notice.body}`
+            : (notice.title || notice.body || '');
+        if (!text) return;
+        el.textContent = text;
+        el.className = 'stage-notice-pill visible' +
+            (st === 'RESULTS_READY' || st === 'PLAYER_SETTLED' ? ' stage-results'
+                : (st === 'NEXT_ROUND_READY' || st === 'READY_TO_START' ? ' stage-next'
+                    : (st === 'STREAM_STALLED' ? ' stage-warn' : '')));
+        this.playStageChime(st);
+        if (this.stageNoticeTimer) clearTimeout(this.stageNoticeTimer);
+        this.stageNoticeTimer = setTimeout(() => {
+            el.classList.remove('visible');
+        }, 5500);
+    },
+
     handleSongDetected(song, playerName) {
+        const isResultBackfill = song.source === 'RESULT_BACKFILL';
         const info = {
             chartId: song.chartId,
             chartType: song.chartType,
@@ -625,15 +950,116 @@ const DuelStage = {
             charter: song.charter,
             bpm: song.bpm,
             coverUrl: song.coverUrl,
-            detectedBy: song.source === 'OFFICIAL_CATALOG' ? `官方库匹配 (${playerName})` : `画面捕获 (${playerName})`,
+            detectedBy: isResultBackfill
+                ? (song.fromCatalog ? `结算曲库校准 (${playerName})` : `结算页识别 (${playerName})`)
+                : (song.source === 'OFFICIAL_CATALOG' ? `谱面库匹配 (${playerName})` : `加载页捕获 (${playerName})`),
             updatedAtMs: Date.now()
         };
+
+        // Settlement-header backfill ONLY enriches song metadata — NEVER wipes results or leaves RESULTS phase!
+        if (isResultBackfill) {
+            const cur = this.duelState.song;
+            const curIsOfficial = Boolean(cur && cur.title && cur.chartType && cur.chartType !== 'CUSTOM' && !String(cur.chartId || '').startsWith('CUSTOM'));
+            // If we already locked the exact same official chart during Intro, only fill missing diff/level/charter
+            if (curIsOfficial && (!song.fromCatalog || cur.chartId === info.chartId)) {
+                if (song.fromCatalog && cur.chartId === info.chartId && (cur.difficulty !== info.difficulty || cur.level !== info.level)) {
+                    this.duelState.song = { ...cur, difficulty: info.difficulty || cur.difficulty, level: info.level || cur.level, charter: info.charter || cur.charter };
+                    this.renderSongBanner();
+                    if (this.duelState.phase === 'RESULTS') this.renderResultsBoard();
+                    if (this.roomClient) this.roomClient.sendDuelUpdate({ song: this.duelState.song });
+                }
+                return;
+            }
+            // Upgrade empty, custom, or mis-matched intro song with verified official Settlement Header match!
+            if (!cur || !cur.title || !curIsOfficial || song.fromCatalog) {
+                this.currentSongMeta = {
+                    fromCatalog: Boolean(song.fromCatalog),
+                    distance: typeof song.distance === 'number' ? song.distance : (song.fromCatalog ? 0.06 : 0.5),
+                    chartId: info.chartId
+                };
+                this.duelState.song = info;
+                this.renderSongBanner();
+                if (this.duelState.phase === 'RESULTS') this.renderResultsBoard();
+                this.toast(`🎵 结算校准曲目：${info.title} [${info.difficulty} ${info.level}]`, 3200);
+                if (this.roomClient) {
+                    this.roomClient.sendDuelUpdate({ song: info });
+                }
+            }
+            return;
+        }
+
+        // Guard: if any player is currently sitting on the Settlement Screen waiting for teammates to finish,
+        // do NOT wipe freshly captured results due to a stray/early intro card on another stream!
+        const anyInResultNow = this.streams.some(s => (this.duelState.livePlayers[s.streamId]?.screenState === 'RESULT'));
+        const existingResultCount = Object.keys(this.duelState.results || {}).length;
+        const latestResTs = existingResultCount > 0
+            ? Math.max(...Object.values(this.duelState.results).map(r => Number(r.updatedAtMs || 0)))
+            : 0;
+        const allSettled = this.streams.length > 0 && existingResultCount >= this.streams.length;
+
+        const shouldStartNewRound = this.duelState.phase === 'RESULTS'
+            || (existingResultCount > 0 && !anyInResultNow && (allSettled || (Date.now() - latestResTs > 15000)));
+
+        // Multi-player redundancy confidence upgrade within the SAME round:
+        // If another player already recognized a song this round, only replace it when the new match
+        // has strictly higher confidence (OFFICIAL_CATALOG > CUSTOM, or distance improves by > 0.025).
+        if (!shouldStartNewRound && this.duelState.song && this.duelState.song.title) {
+            const curIsOfficial = Boolean(
+                this.duelState.song.chartType &&
+                this.duelState.song.chartType !== 'CUSTOM' &&
+                !String(this.duelState.song.chartId || '').startsWith('CUSTOM')
+            );
+            const newIsOfficial = Boolean(song.fromCatalog);
+            const prevDist = typeof this.currentSongMeta?.distance === 'number' ? this.currentSongMeta.distance : 0.5;
+            const newDist = typeof song.distance === 'number' ? song.distance : 0.5;
+            const shouldUpgrade = (!curIsOfficial && newIsOfficial) ||
+                (curIsOfficial && newIsOfficial && (newDist + 0.025 < prevDist));
+            if (!shouldUpgrade) {
+                return;
+            }
+        }
+
+        if (shouldStartNewRound) {
+            this._clearAutoTimers();
+            this._clearAllGhostStreams();
+            if (this.duelState.phase === 'RESULTS') {
+                this.duelState.roundNumber = (this.duelState.roundNumber || 1) + 1;
+            }
+            this.duelState.results = {};
+            this.duelState.livePlayers = {};
+            this.duelState.resultsUntilMs = 0;
+            this.duelState.streamDelaysMs = {};
+            this.streamHealthReasons.clear();
+            this.autoSyncRound = 0;
+            this.autoSyncAttempt = 0;
+            this.autoSyncRefined = false;
+            this.visionEngine.resetRound({ requireLeaveResult: false });
+        }
+
+        this.currentSongMeta = {
+            fromCatalog: Boolean(song.fromCatalog),
+            distance: typeof song.distance === 'number' ? song.distance : (song.fromCatalog ? 0.08 : 0.5),
+            chartId: info.chartId
+        };
         this.duelState.song = info;
-        this.duelState.phase = 'GAMEPLAY';
+        if (shouldStartNewRound || this.duelState.phase !== 'RESULTS') {
+            this.duelState.phase = 'GAMEPLAY';
+        }
         this.renderAll();
-        this.toast(`🎵 自动识别曲目：${info.title} [${info.difficulty} ${info.level}]`, 3600);
+        this.toast(`🎵 已锁定曲目：${info.title} [${info.difficulty} ${info.level}]`, 3600);
         if (this.roomClient) {
-            this.roomClient.sendDuelUpdate({ song: info, phase: 'GAMEPLAY' });
+            if (shouldStartNewRound) {
+                const zeroed = {};
+                for (const s of this.streams) zeroed[s.streamId] = 0;
+                if (Object.keys(zeroed).length > 0) this.roomClient.sendSyncDelays(zeroed);
+            }
+            this.roomClient.sendDuelUpdate({
+                song: info,
+                phase: this.duelState.phase,
+                resultsUntilMs: shouldStartNewRound ? 0 : (this.duelState.resultsUntilMs || 0),
+                clearResults: shouldStartNewRound,
+                clearLivePlayers: shouldStartNewRound
+            });
         }
     },
 
@@ -652,16 +1078,47 @@ const DuelStage = {
         this.duelState.livePlayers[streamId] = existing;
         this.renderGrid();
 
-        // Auto-trigger gameplay sync ~2.8s after all players enter PLAYING in a new round!
-        if (state === 'PLAYING' && this.role === 'host' && this.streams.length >= 2 && this.autoSyncedRound !== this.duelState.roundNumber) {
+        if (this.isActiveEngine && this.roomClient && (state === 'INTRO' || state === 'RESULT')) {
+            this.dirtyLiveStreams.add(streamId);
+            this._scheduleLiveScoreFlush();
+        }
+
+        // Automatically start multi-stage visual+audio sync once >=2 players are PLAYING!
+        if (state === 'PLAYING' && this.isActiveEngine && this.streams.length >= 2) {
             const playingCount = this.streams.filter(s => (this.duelState.livePlayers[s.streamId]?.screenState === 'PLAYING')).length;
-            if (playingCount >= 2 && playingCount === this.streams.length) {
-                this.autoSyncedRound = this.duelState.roundNumber;
-                setTimeout(() => {
-                    if (this.duelState.phase === 'GAMEPLAY') this.runAutoSync(true);
-                }, 2800);
+            if (playingCount >= 2 && this.autoSyncRound !== this.duelState.roundNumber) {
+                this.autoSyncRound = this.duelState.roundNumber;
+                this.autoSyncAttempt = 0;
+                this.autoSyncRefined = false;
+                this._scheduleAutoSyncAttempt(4600);
             }
         }
+    },
+
+    _scheduleAutoSyncAttempt(delayMs) {
+        if (this.autoSyncTimer) { clearTimeout(this.autoSyncTimer); this.autoSyncTimer = null; }
+        this.autoSyncTimer = setTimeout(async () => {
+            this.autoSyncTimer = null;
+            if (!this.isActiveEngine || this.duelState.phase !== 'GAMEPLAY' || this.streams.length < 2) return;
+            this.autoSyncAttempt++;
+            const ok = await this.runAutoSync(true);
+            if (ok) {
+                // Schedule one fine refinement pass 4.5s after initial sync settles!
+                if (!this.autoSyncRefined) {
+                    this.autoSyncRefined = true;
+                    this._scheduleAutoSyncAttempt(4500);
+                }
+            } else if (this.autoSyncAttempt < 6) {
+                // Retry automatically once denser notes appear on the playfield
+                this._scheduleAutoSyncAttempt(3200);
+            }
+        }, delayMs);
+    },
+
+    _clearAutoTimers() {
+        if (this.autoSyncTimer) { clearTimeout(this.autoSyncTimer); this.autoSyncTimer = null; }
+        if (this.resultsAutoReturnTimer) { clearTimeout(this.resultsAutoReturnTimer); this.resultsAutoReturnTimer = null; }
+        if (this.partialResultFallbackTimer) { clearTimeout(this.partialResultFallbackTimer); this.partialResultFallbackTimer = null; }
     },
 
     handleLiveScore(streamId, playerName, info) {
@@ -679,10 +1136,39 @@ const DuelStage = {
         };
         this.renderGrid();
 
+        if (this.roomClient) {
+            this.dirtyLiveStreams.add(streamId);
+            this._scheduleLiveScoreFlush();
+        }
+    },
+
+    _scheduleLiveScoreFlush() {
         const now = Date.now();
-        if (this.roomClient && now - this.lastLivePushTs >= 650) {
-            this.lastLivePushTs = now;
-            this.roomClient.sendDuelUpdate({ livePlayers: this.duelState.livePlayers });
+        const elapsed = now - this.lastLivePushTs;
+        if (elapsed >= 120) {
+            this._flushLiveScores();
+            return;
+        }
+        if (!this.livePushTimer) {
+            this.livePushTimer = setTimeout(() => {
+                this.livePushTimer = null;
+                this._flushLiveScores();
+            }, Math.max(20, 120 - elapsed));
+        }
+    },
+
+    _flushLiveScores() {
+        if (!this.roomClient || this.dirtyLiveStreams.size === 0) return;
+        const deltaPayload = {};
+        for (const sid of this.dirtyLiveStreams) {
+            if (this.duelState.livePlayers[sid]) {
+                deltaPayload[sid] = this.duelState.livePlayers[sid];
+            }
+        }
+        this.dirtyLiveStreams.clear();
+        if (Object.keys(deltaPayload).length > 0) {
+            this.lastLivePushTs = Date.now();
+            this.roomClient.sendDuelUpdate({ livePlayers: deltaPayload });
         }
     },
 
@@ -706,66 +1192,203 @@ const DuelStage = {
         this.duelState.results[streamId] = entry;
         this.toast(`🏆 已捕获 ${playerName} 结算成绩：${entry.achievement.toFixed(4)}% (${entry.rank})`, 3600);
 
-        // If all active players have reached settlement, auto-transition to Final Ranking screen!
         const activeCount = this.streams.length;
         const doneCount = this.streams.filter(s => Boolean(this.duelState.results[s.streamId])).length;
         const updatePayload = { results: { [streamId]: entry } };
+
         if (activeCount > 0 && doneCount >= activeCount) {
-            this.duelState.phase = 'RESULTS';
-            updatePayload.phase = 'RESULTS';
-            this.toast('🎉 全部选手结算完毕，已自动切换至最终排名画面！', 4000);
+            // ALL active players settled -> automatically display Final Ranking page for 5 seconds!
+            this._enterAutoResultsShowcase(this.SHOWCASE_MS, updatePayload);
+            return;
         }
+
+        // Notify the individual settled player without interrupting players still playing
+        if (this.isActiveEngine && this.roomClient) {
+            this.roomClient.sendDuelNotice({
+                stage: 'PLAYER_SETTLED',
+                title: '已识别你的结算成绩',
+                body: `${entry.achievement.toFixed(4)}% (${entry.rank}) · 等待其他选手完曲后公布最终排名`,
+                targetStreamId: streamId,
+                roundNumber: this.duelState.roundNumber || 1,
+                alsoChat: false
+            });
+        }
+
+        // Fallback safety: if another player quit mid-song, still display ranking after 12s
+        if (this.isActiveEngine && activeCount > 1 && doneCount > 0 && !this.partialResultFallbackTimer) {
+            this.partialResultFallbackTimer = setTimeout(() => {
+                this.partialResultFallbackTimer = null;
+                if (this.duelState.phase !== 'RESULTS' && Object.keys(this.duelState.results || {}).length > 0) {
+                    this._enterAutoResultsShowcase(this.SHOWCASE_MS, {});
+                }
+            }, this.PARTIAL_FALLBACK_MS);
+        }
+
         this.renderAll();
         if (this.roomClient) {
             this.roomClient.sendDuelUpdate(updatePayload);
         }
     },
 
+    _enterAutoResultsShowcase(durationMs = 5000, extraPayload = {}) {
+        if (this.partialResultFallbackTimer) {
+            clearTimeout(this.partialResultFallbackTimer);
+            this.partialResultFallbackTimer = null;
+        }
+        if (this.autoSyncTimer) {
+            clearTimeout(this.autoSyncTimer);
+            this.autoSyncTimer = null;
+        }
+        const untilMs = Date.now() + durationMs;
+        this.duelState.phase = 'RESULTS';
+        this.duelState.resultsUntilMs = untilMs;
+        this.renderAll();
+        this.toast(`🎉 全部选手结算完毕！自动展示最终排名 ${Math.round(durationMs / 1000)} 秒...`, 3500);
+
+        if (this.roomClient) {
+            this.roomClient.sendDuelUpdate({
+                ...extraPayload,
+                phase: 'RESULTS',
+                resultsUntilMs: untilMs
+            });
+
+            if (this.isActiveEngine) {
+                const roundNo = this.duelState.roundNumber || 1;
+                const ranked = Object.values(this.duelState.results || {}).sort((a, b) => {
+                    if (Math.abs((b.achievement || 0) - (a.achievement || 0)) > 1e-6) {
+                        return (b.achievement || 0) - (a.achievement || 0);
+                    }
+                    return (b.dxScore || 0) - (a.dxScore || 0);
+                });
+                ranked.forEach((r, idx) => {
+                    this.roomClient.sendDuelNotice({
+                        stage: 'RESULTS_READY',
+                        title: `第 ${roundNo} 曲已结算 · 排名 #${idx + 1}`,
+                        body: `达成率 ${Number(r.achievement || 0).toFixed(4)}% (${r.rank}) · 请返回选曲页面等待下一首`,
+                        targetStreamId: r.streamId,
+                        roundNumber: roundNo,
+                        alsoChat: false
+                    });
+                });
+                const summary = ranked.map((r, i) => `#${i + 1} ${r.playerName} ${Number(r.achievement || 0).toFixed(4)}%`).join(' | ');
+                this.roomClient.sendDuelNotice({
+                    stage: 'RESULTS_READY',
+                    title: `第 ${roundNo} 曲结算完毕`,
+                    body: summary ? `${summary} · 5s 后进入下一局` : '5s 后返回舞台',
+                    roundNumber: roundNo,
+                    alsoChat: true
+                });
+            }
+        }
+
+        if (this.resultsAutoReturnTimer) clearTimeout(this.resultsAutoReturnTimer);
+        if (this.isActiveEngine) {
+            this.resultsAutoReturnTimer = setTimeout(() => {
+                this.resultsAutoReturnTimer = null;
+                if (this.duelState.phase === 'RESULTS') {
+                    this._finishResultsShowcaseAndPrepareNext();
+                }
+            }, durationMs);
+        }
+    },
+
+    _finishResultsShowcaseAndPrepareNext() {
+        this._clearAllGhostStreams();
+        this.currentSongMeta = null;
+        this.streamHealthReasons.clear();
+        this.duelState.phase = 'GAMEPLAY';
+        this.duelState.resultsUntilMs = 0;
+        this.duelState.roundNumber = (this.duelState.roundNumber || 1) + 1;
+        this.duelState.song = null;
+        this.duelState.livePlayers = {};
+        this.duelState.results = {};
+        this.duelState.streamDelaysMs = {};
+        this.autoSyncRound = 0;
+        this.autoSyncAttempt = 0;
+        this.autoSyncRefined = false;
+        this.visionEngine.resetRound({ requireLeaveResult: true });
+        this.renderAll();
+        if (this.roomClient) {
+            this.roomClient.sendDuelReset(true);
+            if (this.isActiveEngine) {
+                this.roomClient.sendDuelNotice({
+                    stage: 'NEXT_ROUND_READY',
+                    title: `Round #${this.duelState.roundNumber} 已就绪`,
+                    body: '排名展示完毕，现在可以再开下一首歌曲！',
+                    roundNumber: this.duelState.roundNumber,
+                    alsoChat: true
+                });
+            }
+        }
+    },
+
+    startResultsCountdownLoop() {
+        if (this.resultsCountdownTimer) clearInterval(this.resultsCountdownTimer);
+        this.resultsCountdownTimer = setInterval(() => {
+            const pill = document.getElementById('resultsCountdownPill');
+            const textEl = document.getElementById('resultsCountdownText');
+            const fillEl = document.getElementById('resultsCountdownFill');
+            if (!pill || !textEl || !fillEl) return;
+            const until = Number(this.duelState.resultsUntilMs || 0);
+            if (this.duelState.phase === 'RESULTS' && until > Date.now()) {
+                const remMs = Math.max(0, until - Date.now());
+                const secs = Math.ceil(remMs / 1000);
+                const pct = Math.max(0, Math.min(100, (remMs / this.SHOWCASE_MS) * 100));
+                pill.classList.remove('hidden');
+                textEl.textContent = `${secs}s 后自动返回对决舞台`;
+                fillEl.style.width = `${pct.toFixed(1)}%`;
+            } else {
+                pill.classList.add('hidden');
+            }
+        }, 200);
+    },
+
     // ========================================================================
-    // Dual-Engine Gameplay Sync (Audio Onset NCC ±10s + Visual Transition Fallback)
+    // Dual-Core Auto Gameplay Sync:
+    //   1) Audio Onset NCC (±10s) when >=2 streams carry active game audio
+    //   2) Playfield Visual Note-Flux NCC (±10s, 0-audio, 180° flip/mirror invariant!)
+    //      — works seamlessly for iOS/iPad ReplayKit & Android/Windows!
     // ========================================================================
     async runAutoSync(silent = false) {
         if (this.streams.length < 2) {
             if (!silent) this.toast('需要至少 2 位选手画面才能执行自动画面同步');
-            return;
+            return false;
         }
+        if (this.syncInFlight) return false;
+        this.syncInFlight = true;
+
         const btn = document.getElementById('btnAutoSync');
         const old = btn ? btn.textContent : '';
-        if (btn) { btn.disabled = true; btn.textContent = '⚡ 正在分析音画时差...'; }
+        if (btn) { btn.disabled = true; btn.textContent = '⚡ 正在分析音符与声纹时差...'; }
 
         try {
             const existing = { ...(this.duelState.streamDelaysMs || {}) };
-            // 1. Primary: Wide-window ±10s Spectral Onset Cross-Correlation
-            const audioRes = await this.audioEngine.calibrateGameplaySync(existing, { maxSearchMs: 10000 });
-            if (audioRes.ok) {
-                this.applyStreamDelays(audioRes.delaysMs);
-                this.toast(`⚡ 声纹画面同步完成！置信度 ${Math.round(audioRes.confidence * 100)}%（已同步推送到 SFU 与所有观战端）`, 4200);
-                return;
+            const activeIds = this.streams.map(s => s.streamId);
+
+            // Core 1: Audio Onset NCC (only when >=2 audio tracks are active & AudioContext is running)
+            if (this.audioEngine && this.audioEngine.tracks.size >= 2 && !this.audioEngine.isSuspended()) {
+                const audioRes = await this.audioEngine.calibrateGameplaySync(existing, { maxSearchMs: 10000 });
+                if (audioRes.ok && audioRes.confidence >= 0.34) {
+                    this.applyStreamDelays(audioRes.delaysMs);
+                    this.toast(`⚡ 声纹画面自动同步完成（置信度 ${Math.round(audioRes.confidence * 100)}%）`, 3800);
+                    return true;
+                }
             }
 
-            // 2. Fallback: Visual Intro -> Playfield Start Timestamp Sync (works even without game audio!)
-            const startMap = this.visionEngine.getPlayStartMap();
-            const activeWithStart = this.streams.filter(s => startMap[s.streamId] > 0);
-            if (activeWithStart.length >= 2) {
-                const rawVirtualStarts = {};
-                for (const s of activeWithStart) {
-                    // Compensate for already-applied SFU delay
-                    rawVirtualStarts[s.streamId] = startMap[s.streamId] - Number(existing[s.streamId] || 0);
-                }
-                const latestStart = Math.max(...Object.values(rawVirtualStarts));
-                const delaysMs = {};
-                for (const s of activeWithStart) {
-                    delaysMs[s.streamId] = Math.max(0, Math.min(11500, Math.round((latestStart - rawVirtualStarts[s.streamId]) / 20) * 20));
-                }
-                this.applyStreamDelays(delaysMs);
-                this.toast('⚡ 已通过开曲画面切换时间差完成视频同步！', 4000);
-                return;
+            // Core 2: Audio-Free Playfield Radial Note-Flux Visual NCC (supports iPad/iOS/Android/180° flip!)
+            const visRes = this.visionEngine.calibrateVisualSync(activeIds, existing, { maxSearchMs: 10000 });
+            if (visRes && visRes.ok) {
+                this.applyStreamDelays(visRes.delaysMs);
+                this.toast(`⚡ ${visRes.message}`, 4000);
+                return true;
             }
 
             if (!silent) {
-                this.toast(`⚠ ${audioRes.message || '暂未检测到足够音画同步特征，可手动微调下方延迟按钮'}`, 4500);
+                this.toast(`⚠ ${(visRes && visRes.message) || '暂未检测到足够音符运动特征，请在游玩出音符后重试'}`, 4200);
             }
+            return false;
         } finally {
+            this.syncInFlight = false;
             if (btn) { btn.disabled = false; btn.textContent = old; }
         }
     },
@@ -796,12 +1419,35 @@ const DuelStage = {
     },
 
     // ========================================================================
-    // Host Toolbar Actions (Phase, Vision Toggle, Catalog Search, Demo Test, Reset)
+    // Minimal Controls & Collapsible Debug Modal Actions
     // ========================================================================
+    openDebugModal() {
+        document.getElementById('debugModal')?.classList.remove('hidden');
+    },
+
+    closeDebugModal() {
+        document.getElementById('debugModal')?.classList.add('hidden');
+    },
+
+    toggleDebugMode() {
+        this.debugMode = !this.debugMode;
+        document.body.classList.toggle('debug-mode', this.debugMode);
+        const btn = document.getElementById('btnToggleNudge');
+        if (btn) btn.classList.toggle('active', this.debugMode);
+        this.toast(this.debugMode ? '🎚 已在选手画面下方展开手动延迟微调条' : '已隐藏手动延迟微调条');
+    },
+
     setPhase(phase) {
         this.duelState.phase = phase;
+        if (phase === 'GAMEPLAY') {
+            this.duelState.resultsUntilMs = 0;
+            if (this.resultsAutoReturnTimer) {
+                clearTimeout(this.resultsAutoReturnTimer);
+                this.resultsAutoReturnTimer = null;
+            }
+        }
         this.renderAll();
-        if (this.roomClient) this.roomClient.sendDuelUpdate({ phase });
+        if (this.roomClient) this.roomClient.sendDuelUpdate({ phase, resultsUntilMs: this.duelState.resultsUntilMs || 0 });
     },
 
     focusAudio(streamId) {
@@ -816,41 +1462,31 @@ const DuelStage = {
         }
     },
 
-    async toggleVision() {
-        this.visionEnabled = !this.visionEnabled;
-        const btn = document.getElementById('btnToggleVision');
-        if (this.visionEnabled) {
-            btn.classList.add('active');
-            btn.textContent = '🤖 AI识曲/识分/结算: 开';
-            await this.visionEngine.start();
-        } else {
-            btn.classList.remove('active');
-            btn.textContent = '🤖 AI识曲/识分/结算: 关';
-            this.visionEngine.stop();
-        }
-    },
-
     startNewRound() {
+        this._clearAutoTimers();
         this.duelState.roundNumber = (this.duelState.roundNumber || 1) + 1;
         this.duelState.phase = 'GAMEPLAY';
+        this.duelState.resultsUntilMs = 0;
         this.duelState.livePlayers = {};
         this.duelState.results = {};
         this.duelState.streamDelaysMs = {};
-        this.autoSyncedRound = 0;
+        this.autoSyncRound = 0;
+        this.autoSyncAttempt = 0;
+        this.autoSyncRefined = false;
         this.visionEngine.resetRound();
         this.renderAll();
         if (this.roomClient) this.roomClient.sendDuelReset(false);
-        this.toast(`✨ 已开启 Round #${this.duelState.roundNumber}，成绩与延迟已清零！`);
+        this.toast(`✨ 已重置为 Round #${this.duelState.roundNumber}！`);
     },
 
     copyObsUrl() {
         const u = new URL(window.location.href);
         u.searchParams.set('mode', 'obs');
-        u.searchParams.set('role', 'viewer');
+        u.searchParams.set('role', 'auto');
         if (this.roomCode) u.searchParams.set('room', this.roomCode);
         const text = u.toString();
         navigator.clipboard?.writeText(text).then(
-            () => this.toast('📋 已复制纯净 OBS 浏览器源地址（1920×1080）！'),
+            () => this.toast('📋 已复制一体化全自动 OBS 浏览器源地址（1920×1080，含自动识曲/同步/识分/5s排名）！', 4500),
             () => prompt('复制以下 OBS 浏览器源地址：', text)
         );
     },
@@ -936,7 +1572,8 @@ const DuelStage = {
                     this.setPhase('RESULTS');
                     this.toast(`✅ 结算识别成功 (${out.elapsedMs}ms): ${out.result.achievement.toFixed(4)}% (${out.result.rank}) | Crit ${out.result.critical} Perf ${out.result.perfect} Grt ${out.result.great} Good ${out.result.good} Miss ${out.result.miss} | DX ${out.result.dxScore}`, 7000);
                 } else if (out.type === 'PLAYING') {
-                    this.toast(`✅ 实时达成率识别 (${out.elapsedMs}ms): ${out.rate.toFixed(4)}% (置信度 ${out.confidence}%)`, 5000);
+                    const eng = out.engine ? ` · ${out.engine}` : '';
+                    this.toast(`✅ 实时达成率识别 (${out.elapsedMs}ms${eng}): ${out.rate.toFixed(4)}% (置信度 ${out.confidence}%)`, 5000);
                 } else {
                     this.toast(`⚠ 未检测到 AstroDX 曲目加载/游玩/结算特征 (${out.elapsedMs}ms)`, 4500);
                 }

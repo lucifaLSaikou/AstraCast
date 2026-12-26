@@ -30,7 +30,11 @@ class DuelSpectatorSlot {
   final String streamId;
   final RTCVideoRenderer renderer;
   RTCPeerConnection? pc;
+  MediaStream? fallbackStream;
+  final List<RTCIceCandidate> pendingIce = [];
+  bool remoteDescSet = false;
   bool connected = false;
+  Timer? keyframeSafetyTimer;
 }
 
 class AstraCastController extends ChangeNotifier {
@@ -102,7 +106,11 @@ class AstraCastController extends ChangeNotifier {
   // AstroDX Duel Multi-Stream Spectator State
   bool isDuelSpectating = false;
   DuelState duelState = const DuelState();
+  DuelStageNotice? latestDuelNotice;
+  Timer? _duelNoticeTimer;
   final Map<String, DuelSpectatorSlot> duelSpectators = {};
+  final Set<String> _duelSubscribingIds = {};
+  Process? _headlessDuelProc;
   String _activeRoomPassword = '';
 
   bool _initialized = false;
@@ -155,7 +163,7 @@ class AstraCastController extends ChangeNotifier {
     final params = <String, String>{
       'room': code,
       'mode': obs ? 'obs' : 'director',
-      'role': obs ? 'viewer' : 'host',
+      'role': obs ? 'auto' : 'host',
     };
     if (_activeRoomPassword.isNotEmpty) {
       params['pass'] = _activeRoomPassword;
@@ -319,6 +327,15 @@ class AstraCastController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void clearDuelNotice() {
+    _duelNoticeTimer?.cancel();
+    _duelNoticeTimer = null;
+    if (latestDuelNotice != null) {
+      latestDuelNotice = null;
+      notifyListeners();
+    }
+  }
+
   void setChatVisibility(bool visible) {
     isChatVisible = visible;
     if (visible && unreadChatCount > 0) {
@@ -411,6 +428,9 @@ class AstraCastController extends ChangeNotifier {
       currentRoom = RoomSnapshot.fromJson(resp.payload as Map<String, dynamic>);
       duelState = currentRoom!.duelState ?? const DuelState();
     }
+    if (currentRoom?.astrodxDuel == true) {
+      unawaited(MobileCaptureChannel.requestNotificationPermission());
+    }
     connectionState = AstraConnectionState.inRoom;
     statusNotice = null;
     notifyListeners();
@@ -445,6 +465,9 @@ class AstraCastController extends ChangeNotifier {
         chatMessages = List<RoomChatMessage>.from(currentRoom!.chatHistory);
         unreadChatCount = 0;
       }
+      if (currentRoom?.astrodxDuel == true) {
+        unawaited(MobileCaptureChannel.requestNotificationPermission());
+      }
       connectionState = AstraConnectionState.inRoom;
       statusNotice = null;
       notifyListeners();
@@ -477,6 +500,7 @@ class AstraCastController extends ChangeNotifier {
     await stopScreenShare();
     await stopWatching();
     await exitDuelSpectatorMode();
+    _stopHeadlessDuelRenderer();
     if (_signaling.isConnected) {
       _signaling.send('room.leave');
     }
@@ -486,6 +510,7 @@ class AstraCastController extends ChangeNotifier {
     }
     currentRoom = null;
     duelState = const DuelState();
+    clearDuelNotice();
     _activeRoomPassword = '';
     chatMessages = const [];
     unreadChatCount = 0;
@@ -509,6 +534,9 @@ class AstraCastController extends ChangeNotifier {
 
     final p = preset ?? selectedPreset;
     await updatePreferences(newPreset: p);
+    if (isAstroDxDuelRoom) {
+      unawaited(MobileCaptureChannel.requestNotificationPermission());
+    }
 
     lastError = null;
     final useNativeWin = Platform.isWindows &&
@@ -1127,16 +1155,90 @@ class AstraCastController extends ChangeNotifier {
     isDuelSpectating = true;
     notifyListeners();
     await _syncDuelSpectatorSubscriptions();
+    // On Windows host/desktop, automatically spin up a silent headless Chromium AI engine
+    // if no OBS source or external browser renderer is already running, so in-app Spectator Mode
+    // gets 100% automatic song detection, 14Hz scoring, visual sync & 5s ranking without opening a browser!
+    unawaited(_ensureHeadlessDuelRendererIfNeeded());
   }
 
   Future<void> exitDuelSpectatorMode() async {
-    if (!isDuelSpectating && duelSpectators.isEmpty) return;
+    if (!isDuelSpectating && duelSpectators.isEmpty && _duelSubscribingIds.isEmpty) return;
     isDuelSpectating = false;
+    _duelSubscribingIds.clear();
     final ids = duelSpectators.keys.toList();
     for (final sid in ids) {
       await _removeDuelSpectatorSlot(sid);
     }
     notifyListeners();
+  }
+
+  String? _findHeadlessBrowserBinary() {
+    if (!Platform.isWindows) return null;
+    const candidates = [
+      r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
+      r'C:\Program Files\Microsoft\Edge\Application\msedge.exe',
+      r'C:\Program Files\Google\Chrome\Application\chrome.exe',
+      r'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
+    ];
+    for (final p in candidates) {
+      if (File(p).existsSync()) return p;
+    }
+    return null;
+  }
+
+  Future<void> _ensureHeadlessDuelRendererIfNeeded() async {
+    if (!Platform.isWindows || currentRoom == null || !currentRoom!.astrodxDuel) return;
+    if (duelState.hostRendererOn || _headlessDuelProc != null) return;
+    // Only auto-start on the host machine (or when connected to local embedded host)
+    final isHostPeer = currentRoom!.hostPeerId == peerId || isConnectedToLocalHost;
+    if (!isHostPeer) return;
+
+    final browser = _findHeadlessBrowserBinary();
+    if (browser == null) return;
+    final url = duelWebStageUrl(obs: true, useShareableHost: false);
+    if (url.isEmpty) return;
+
+    try {
+      final profileDir = Directory(
+        '${Directory.systemTemp.path}${Platform.pathSeparator}astracast_duel_engine_${DateTime.now().millisecondsSinceEpoch}',
+      );
+      final proc = await Process.start(
+        browser,
+        [
+          '--headless=new',
+          '--disable-gpu',
+          '--mute-audio',
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--no-proxy-server',
+          '--disable-background-timer-throttling',
+          '--disable-renderer-backgrounding',
+          '--disable-backgrounding-occluded-windows',
+          '--disable-features=CalculateNativeWinOcclusion',
+          '--autoplay-policy=no-user-gesture-required',
+          '--window-size=1280,720',
+          '--user-data-dir=${profileDir.path}',
+          url,
+        ],
+        runInShell: false,
+      );
+      _headlessDuelProc = proc;
+      unawaited(proc.exitCode.then((_) {
+        if (_headlessDuelProc == proc) {
+          _headlessDuelProc = null;
+        }
+      }));
+    } catch (_) {}
+  }
+
+  void _stopHeadlessDuelRenderer() {
+    final proc = _headlessDuelProc;
+    _headlessDuelProc = null;
+    if (proc != null) {
+      try {
+        proc.kill();
+      } catch (_) {}
+    }
   }
 
   Future<void> _syncDuelSpectatorSubscriptions() async {
@@ -1146,24 +1248,41 @@ class AstraCastController extends ChangeNotifier {
     // Unsubscribe removed streams
     for (final sid in duelSpectators.keys.toList()) {
       if (!activeIds.contains(sid)) {
+        _duelSubscribingIds.remove(sid);
         await _removeDuelSpectatorSlot(sid);
       }
     }
 
-    // Subscribe to all live streams with `synced: true` so SFU delivers synchronized video+audio!
+    // Subscribe to all live streams with `synced: true`, strictly guarded against concurrent
+    // async re-entry so overlapping `room.state` bursts never overwrite an active RTCVideoRenderer!
     for (final st in currentRoom!.streams) {
-      if (duelSpectators.containsKey(st.streamId)) continue;
+      final sid = st.streamId;
+      if (duelSpectators.containsKey(sid) || _duelSubscribingIds.contains(sid)) continue;
+      _duelSubscribingIds.add(sid);
       final renderer = RTCVideoRenderer();
       try {
         await renderer.initialize();
       } catch (_) {}
-      duelSpectators[st.streamId] = DuelSpectatorSlot(
-        streamId: st.streamId,
+
+      // Re-check after async await in case user exited spectator mode or stream left
+      final stillActive = isDuelSpectating &&
+          (currentRoom?.streams.any((x) => x.streamId == sid) ?? false);
+      if (!stillActive) {
+        _duelSubscribingIds.remove(sid);
+        try {
+          await renderer.dispose();
+        } catch (_) {}
+        continue;
+      }
+
+      duelSpectators[sid] = DuelSpectatorSlot(
+        streamId: sid,
         renderer: renderer,
       );
+      _duelSubscribingIds.remove(sid);
       if (_signaling.isConnected) {
         _signaling.send('stream.subscribe', {
-          'streamId': st.streamId,
+          'streamId': sid,
           'synced': true,
         });
       }
@@ -1174,6 +1293,8 @@ class AstraCastController extends ChangeNotifier {
   Future<void> _removeDuelSpectatorSlot(String streamId) async {
     final slot = duelSpectators.remove(streamId);
     if (slot == null) return;
+    slot.keyframeSafetyTimer?.cancel();
+    slot.keyframeSafetyTimer = null;
     if (_signaling.isConnected) {
       _signaling.send('stream.unsubscribe', {'streamId': streamId});
     }
@@ -1183,10 +1304,21 @@ class AstraCastController extends ChangeNotifier {
       } catch (_) {}
       slot.pc = null;
     }
+    if (slot.fallbackStream != null) {
+      try {
+        await slot.fallbackStream!.dispose();
+      } catch (_) {}
+      slot.fallbackStream = null;
+    }
     try {
       slot.renderer.srcObject = null;
       await slot.renderer.dispose();
     } catch (_) {}
+  }
+
+  void triggerDuelAutoSync() {
+    if (!_signaling.isConnected) return;
+    _signaling.send('duel.command', {'action': 'auto_sync'});
   }
 
   void setDuelPhase(String phase) {
@@ -1273,6 +1405,27 @@ class AstraCastController extends ChangeNotifier {
       case 'duel.state':
         if (msg.payload is Map<String, dynamic>) {
           duelState = DuelState.fromJson(msg.payload as Map<String, dynamic>);
+          notifyListeners();
+        }
+        break;
+
+      case 'duel.notice':
+        if (msg.payload is Map<String, dynamic>) {
+          final notice = DuelStageNotice.fromJson(msg.payload as Map<String, dynamic>);
+          latestDuelNotice = notice;
+          _duelNoticeTimer?.cancel();
+          _duelNoticeTimer = Timer(const Duration(seconds: 8), () {
+            if (latestDuelNotice == notice) {
+              latestDuelNotice = null;
+              notifyListeners();
+            }
+          });
+          if (Platform.isAndroid || Platform.isIOS) {
+            unawaited(MobileCaptureChannel.showDuelNotice(
+              title: notice.title,
+              body: notice.body,
+            ));
+          }
           notifyListeners();
         }
         break;
@@ -1453,6 +1606,9 @@ class AstraCastController extends ChangeNotifier {
 
   Future<void> _handleDuelSpectatorOffer(DuelSpectatorSlot slot, String sdp) async {
     final streamId = slot.streamId;
+    slot.keyframeSafetyTimer?.cancel();
+    slot.remoteDescSet = false;
+    slot.pendingIce.clear();
     if (slot.pc != null) {
       try {
         await slot.pc!.close();
@@ -1462,6 +1618,22 @@ class AstraCastController extends ChangeNotifier {
 
     final pc = await createPeerConnection(_rtcConfig());
     slot.pc = pc;
+
+    void markConnectedAndRequestKeyframe() {
+      if (!slot.connected) {
+        slot.connected = true;
+        notifyListeners();
+      }
+      if (_signaling.isConnected) {
+        _signaling.send('stream.keyframe', {'streamId': streamId});
+      }
+      slot.keyframeSafetyTimer?.cancel();
+      slot.keyframeSafetyTimer = Timer(const Duration(milliseconds: 900), () {
+        if (isDuelSpectating && duelSpectators[streamId] == slot && _signaling.isConnected) {
+          _signaling.send('stream.keyframe', {'streamId': streamId});
+        }
+      });
+    }
 
     pc.onIceCandidate = (cand) {
       if (cand.candidate == null) return;
@@ -1476,25 +1648,40 @@ class AstraCastController extends ChangeNotifier {
       });
     };
 
-    pc.onTrack = (event) {
-      if (event.track.kind == 'video' && event.streams.isNotEmpty) {
+    pc.onTrack = (event) async {
+      if (event.track.kind != 'video') return;
+      if (event.streams.isNotEmpty) {
         slot.renderer.srcObject = event.streams.first;
-        slot.connected = true;
+      } else {
+        // Unified Plan fallback when track arrives without an associated MediaStream
+        final ms = slot.fallbackStream ?? await createLocalMediaStream('duel_$streamId');
+        slot.fallbackStream = ms;
+        await ms.addTrack(event.track);
+        slot.renderer.srcObject = ms;
+      }
+      markConnectedAndRequestKeyframe();
+    };
+
+    pc.onAddStream = (stream) {
+      if (stream.getVideoTracks().isNotEmpty || slot.renderer.srcObject == null) {
+        slot.renderer.srcObject = stream;
+      }
+      markConnectedAndRequestKeyframe();
+    };
+
+    pc.onIceConnectionState = (state) {
+      if (state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
+          state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+        markConnectedAndRequestKeyframe();
+      } else if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
+        slot.connected = false;
         notifyListeners();
       }
     };
 
-    pc.onAddStream = (stream) {
-      slot.renderer.srcObject = stream;
-      slot.connected = true;
-      notifyListeners();
-    };
-
     pc.onConnectionState = (state) {
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
-        slot.connected = true;
-        _signaling.send('stream.keyframe', {'streamId': streamId});
-        notifyListeners();
+        markConnectedAndRequestKeyframe();
       } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
         slot.connected = false;
         notifyListeners();
@@ -1502,14 +1689,29 @@ class AstraCastController extends ChangeNotifier {
     };
 
     await pc.setRemoteDescription(RTCSessionDescription(sdp, 'offer'));
+    slot.remoteDescSet = true;
+    for (final c in List<RTCIceCandidate>.from(slot.pendingIce)) {
+      try {
+        await pc.addCandidate(c);
+      } catch (_) {}
+    }
+    slot.pendingIce.clear();
+
     final answer = await pc.createAnswer();
-    await pc.setLocalDescription(answer);
+    String finalAnswerSdp = answer.sdp ?? '';
+    try {
+      final tuned = SdpOptimizer.optimizeVideoSdp(finalAnswerSdp, maxBitrateKbps: 12000);
+      await pc.setLocalDescription(RTCSessionDescription(tuned, answer.type));
+      finalAnswerSdp = tuned;
+    } catch (_) {
+      await pc.setLocalDescription(answer);
+    }
 
     _signaling.send('webrtc.answer', {
       'role': 'subscribe',
       'streamId': streamId,
       'type': 'answer',
-      'sdp': answer.sdp ?? '',
+      'sdp': finalAnswerSdp,
     });
   }
 
@@ -1536,8 +1738,12 @@ class AstraCastController extends ChangeNotifier {
         }
       } else if (role == 'subscribe') {
         if (isDuelSpectating && duelSpectators.containsKey(streamId)) {
-          final spc = duelSpectators[streamId]?.pc;
-          if (spc != null) await spc.addCandidate(candidate);
+          final slot = duelSpectators[streamId]!;
+          if (slot.pc != null && slot.remoteDescSet) {
+            await slot.pc!.addCandidate(candidate);
+          } else {
+            slot.pendingIce.add(candidate);
+          }
         } else if (_subPC != null) {
           await _subPC!.addCandidate(candidate);
         }
@@ -1691,8 +1897,10 @@ class AstraCastController extends ChangeNotifier {
     unawaited(stopScreenShare());
     unawaited(stopWatching());
     unawaited(exitDuelSpectatorMode());
+    _stopHeadlessDuelRenderer();
     currentRoom = null;
     duelState = const DuelState();
+    clearDuelNotice();
     chatMessages = const [];
     unreadChatCount = 0;
     connectionState = AstraConnectionState.disconnected;
@@ -1710,6 +1918,7 @@ class AstraCastController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _duelNoticeTimer?.cancel();
     _statsTimer?.cancel();
     _sigSub?.cancel();
     _connSub?.cancel();
@@ -1718,6 +1927,7 @@ class AstraCastController extends ChangeNotifier {
     unawaited(stopScreenShare());
     unawaited(stopWatching());
     unawaited(exitDuelSpectatorMode());
+    _stopHeadlessDuelRenderer();
     unawaited(_signaling.dispose());
     unawaited(_hostManager.stopHost());
     if (_renderersReady) {

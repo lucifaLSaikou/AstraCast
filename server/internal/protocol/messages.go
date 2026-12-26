@@ -97,9 +97,22 @@ type DuelPlayerLive struct {
 	Rate         float64 `json:"rate"`
 	DeltaFrom101 float64 `json:"deltaFrom101"`
 	DelayMs      int     `json:"delayMs"`
-	ScreenState  string  `json:"screenState,omitempty"` // IDLE | INTRO | PLAYING | RESULT
+	ScreenState  string  `json:"screenState,omitempty"`  // IDLE | INTRO | PLAYING | RESULT
+	StreamStatus string  `json:"streamStatus,omitempty"` // OK | RECONNECTING | SCORE_LOST | VIDEO_FROZEN | VIDEO_LOST
 	PlayStartMs  int64   `json:"playStartMs,omitempty"`
 	UpdatedAtMs  int64   `json:"updatedAtMs,omitempty"`
+}
+
+// DuelNoticePayload delivers stage action alerts to players via WebSocket and native notifications.
+type DuelNoticePayload struct {
+	Stage          string `json:"stage"` // READY_TO_START | PLAYER_SETTLED | RESULTS_READY | NEXT_ROUND_READY | STREAM_STALLED
+	Title          string `json:"title"`
+	Body           string `json:"body"`
+	TargetPeerID   string `json:"targetPeerId,omitempty"`
+	TargetStreamID string `json:"targetStreamId,omitempty"`
+	RoundNumber    int    `json:"roundNumber,omitempty"`
+	AlsoChat       bool   `json:"alsoChat,omitempty"`
+	TimestampMs    int64  `json:"timestampMs,omitempty"`
 }
 
 // DuelPlayerResult stores the parsed AstroDX settlement screen metrics for final ranking.
@@ -123,31 +136,41 @@ type DuelPlayerResult struct {
 
 // DuelState holds synchronized AstroDX Duel Room state broadcast to all spectators and host renderers.
 type DuelState struct {
-	Phase          string                      `json:"phase"` // GAMEPLAY | RESULTS
-	Song           *DuelSongInfo               `json:"song,omitempty"`
-	LivePlayers    map[string]DuelPlayerLive   `json:"livePlayers,omitempty"`
-	Results        map[string]DuelPlayerResult `json:"results,omitempty"`
-	SyncEnabled    bool                        `json:"syncEnabled"`
-	StreamDelaysMs map[string]int              `json:"streamDelaysMs,omitempty"`
-	AudioFocusID   string                      `json:"audioFocusId,omitempty"`
-	AudioMode      string                      `json:"audioMode,omitempty"` // SINGLE_FOCUS | MIX_SYNC
-	HostRendererOn bool                        `json:"hostRendererOn,omitempty"`
-	RoundNumber    int                         `json:"roundNumber"`
-	UpdatedAtMs    int64                       `json:"updatedAtMs"`
+	Phase              string                      `json:"phase"` // GAMEPLAY | RESULTS
+	Song               *DuelSongInfo               `json:"song,omitempty"`
+	LivePlayers        map[string]DuelPlayerLive   `json:"livePlayers,omitempty"`
+	Results            map[string]DuelPlayerResult `json:"results,omitempty"`
+	ResultsUntilMs     int64                       `json:"resultsUntilMs,omitempty"`
+	SyncEnabled        bool                        `json:"syncEnabled"`
+	StreamDelaysMs     map[string]int              `json:"streamDelaysMs,omitempty"`
+	AudioFocusID       string                      `json:"audioFocusId,omitempty"`
+	AudioMode          string                      `json:"audioMode,omitempty"` // SINGLE_FOCUS | MIX_SYNC
+	HostRendererOn     bool                        `json:"hostRendererOn,omitempty"`
+	HostRendererPeerID string                      `json:"hostRendererPeerId,omitempty"`
+	RoundNumber        int                         `json:"roundNumber"`
+	UpdatedAtMs        int64                       `json:"updatedAtMs"`
 }
 
 // DuelUpdateRequest merges partial state updates into the room's AstroDX Duel state.
 type DuelUpdateRequest struct {
-	Phase          *string                      `json:"phase,omitempty"`
-	Song           *DuelSongInfo                `json:"song,omitempty"`
-	ClearSong      bool                         `json:"clearSong,omitempty"`
-	LivePlayers    map[string]DuelPlayerLive    `json:"livePlayers,omitempty"`
-	Results        map[string]DuelPlayerResult  `json:"results,omitempty"`
-	SyncEnabled    *bool                        `json:"syncEnabled,omitempty"`
-	StreamDelaysMs map[string]int               `json:"streamDelaysMs,omitempty"`
-	AudioFocusID   *string                      `json:"audioFocusId,omitempty"`
-	AudioMode      *string                      `json:"audioMode,omitempty"`
-	HostRendererOn *bool                        `json:"hostRendererOn,omitempty"`
+	Phase            *string                      `json:"phase,omitempty"`
+	Song             *DuelSongInfo                `json:"song,omitempty"`
+	ClearSong        bool                         `json:"clearSong,omitempty"`
+	ClearLivePlayers bool                         `json:"clearLivePlayers,omitempty"`
+	ClearResults     bool                         `json:"clearResults,omitempty"`
+	LivePlayers      map[string]DuelPlayerLive    `json:"livePlayers,omitempty"`
+	Results          map[string]DuelPlayerResult  `json:"results,omitempty"`
+	ResultsUntilMs   *int64                       `json:"resultsUntilMs,omitempty"`
+	SyncEnabled      *bool                        `json:"syncEnabled,omitempty"`
+	StreamDelaysMs   map[string]int               `json:"streamDelaysMs,omitempty"`
+	AudioFocusID     *string                      `json:"audioFocusId,omitempty"`
+	AudioMode        *string                      `json:"audioMode,omitempty"`
+	HostRendererOn   *bool                        `json:"hostRendererOn,omitempty"`
+}
+
+// DuelCommandRequest relays lightweight control triggers (e.g. manual re-sync) to the active AI renderer.
+type DuelCommandRequest struct {
+	Action string `json:"action"` // auto_sync | rescan_song
 }
 
 // DuelResetRequest resets scores, results, and sync delays for a new AstroDX duel round.

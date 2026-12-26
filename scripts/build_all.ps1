@@ -37,8 +37,8 @@ $relAnd = Join-Path $root "releases\android"
 $relIos = Join-Path $root "releases\ios"
 New-Item -ItemType Directory -Force -Path $relWin, $relAnd, $relIos | Out-Null
 
-# Clean & copy Windows full runnable bundle
-Get-ChildItem $relWin -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+# Clean & copy Windows full runnable bundle while preserving duel-covers/ (1,513 covers)
+Get-ChildItem $relWin -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'duel-covers' } | Remove-Item -Recurse -Force
 Copy-Item -Recurse -Force (Join-Path $root "app\build\windows\x64\runner\Release\*") $relWin
 
 # Copy Android APK

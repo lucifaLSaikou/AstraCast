@@ -277,11 +277,118 @@ html, body {
     background: rgba(8, 12, 28, 0.92);
     border: 2px solid var(--accent-border, rgba(56, 189, 248, 0.55));
     box-shadow: 0 12px 34px rgba(0, 0, 0, 0.55), 0 0 22px var(--accent-glow, rgba(56, 189, 248, 0.16));
-    transition: border-color 0.25s ease, box-shadow 0.25s ease;
+    transition: border-color 0.35s ease, box-shadow 0.35s ease, transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
 }
 .player-card.is-leader {
     border-color: rgba(251, 191, 36, 0.88);
     box-shadow: 0 12px 36px rgba(0, 0, 0, 0.6), 0 0 28px rgba(251, 191, 36, 0.28);
+}
+
+/* Reconnecting / Stall Frosted Cosmic Loading Overlay */
+.pov-reconnect-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    background: rgba(5, 9, 24, 0.78);
+    backdrop-filter: blur(12px) saturate(0.75);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.32s ease;
+    text-align: center;
+    padding: 20px;
+}
+.pov-reconnect-overlay.active {
+    opacity: 1;
+    pointer-events: auto;
+}
+.cosmic-spinner {
+    width: 54px;
+    height: 54px;
+    border-radius: 50%;
+    border: 3px solid rgba(56, 189, 248, 0.18);
+    border-top-color: #38bdf8;
+    border-right-color: #c084fc;
+    box-shadow: 0 0 24px rgba(56, 189, 248, 0.35);
+    animation: cosmicSpin 0.95s linear infinite;
+}
+.pov-reconnect-title {
+    font-size: 20px;
+    font-weight: 900;
+    color: #f8fafc;
+    letter-spacing: 0.4px;
+}
+.pov-reconnect-sub {
+    font-size: 14px;
+    font-weight: 600;
+    color: #94a3b8;
+    max-width: 360px;
+    line-height: 1.45;
+}
+@keyframes cosmicSpin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+}
+
+/* Stage Notice Floating Pill */
+.stage-notice-pill {
+    position: absolute;
+    top: 84px;
+    left: 50%;
+    transform: translate(-50%, -14px) scale(0.96);
+    z-index: 40;
+    padding: 10px 24px;
+    border-radius: 999px;
+    background: rgba(9, 15, 36, 0.92);
+    border: 1.5px solid rgba(56, 189, 248, 0.65);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.62), 0 0 24px rgba(56, 189, 248, 0.25);
+    color: #f8fafc;
+    font-size: 15px;
+    font-weight: 800;
+    letter-spacing: 0.3px;
+    backdrop-filter: blur(12px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.28s ease, transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    white-space: nowrap;
+}
+.stage-notice-pill.visible {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+}
+.stage-notice-pill.stage-results {
+    border-color: rgba(251, 191, 36, 0.78);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.62), 0 0 26px rgba(251, 191, 36, 0.28);
+}
+.stage-notice-pill.stage-next {
+    border-color: rgba(52, 211, 153, 0.78);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.62), 0 0 24px rgba(52, 211, 153, 0.28);
+}
+.stage-notice-pill.stage-warn {
+    border-color: rgba(244, 63, 94, 0.8);
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.62), 0 0 24px rgba(244, 63, 94, 0.28);
+}
+
+@keyframes songSwapPulse {
+    0% { transform: scale(0.985); filter: brightness(1.32); }
+    50% { transform: scale(1.008); filter: brightness(1.12); }
+    100% { transform: scale(1); filter: brightness(1); }
+}
+.now-playing-bar.song-swapped {
+    animation: songSwapPulse 0.52s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes resRowEnter {
+    from { opacity: 0; transform: translateY(18px) scale(0.985); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+}
+#sceneResults.results-visible .result-row {
+    animation: resRowEnter 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation-delay: calc(var(--row-idx, 0) * 65ms);
 }
 
 .pov-video-wrap {
@@ -492,16 +599,19 @@ html, body {
     box-shadow: 0 0 18px rgba(251, 191, 36, 0.75);
 }
 
-/* Inline Host-Only Sync Micro-Adjusters (hidden in OBS mode) */
+/* Inline Sync Micro-Adjusters (hidden by default; visible ONLY when debug mode is enabled) */
 .dock-sync-controls {
-    display: flex;
+    display: none;
     align-items: center;
     justify-content: space-between;
     margin-top: 2px;
     font-size: 12px;
     color: var(--text-muted);
 }
-body.mode-obs .dock-sync-controls { display: none !important; }
+body.debug-mode:not(.mode-obs) .dock-sync-controls { display: flex; }
+body.mode-obs .dock-sync-controls,
+body.mode-obs .audio-unlock-pill,
+body.mode-obs .toast-banner { display: none !important; }
 .sync-nudge-group {
     display: flex;
     align-items: center;
@@ -1053,4 +1163,79 @@ body.mode-obs .director-dock { display: none !important; }
     font-size: 14px;
     font-weight: 800;
     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.65);
+}
+
+.results-hero-right {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+}
+.results-countdown-pill {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 190px;
+    padding: 8px 14px;
+    border-radius: 12px;
+    background: rgba(6, 10, 26, 0.88);
+    border: 1px solid rgba(56, 189, 248, 0.55);
+    font-size: 12.5px;
+    font-weight: 800;
+    color: #7dd3fc;
+}
+.results-countdown-track {
+    width: 100%;
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.9);
+    overflow: hidden;
+}
+.results-countdown-fill {
+    height: 100%;
+    width: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #38bdf8, #a855f7, #f59e0b);
+    transition: width 0.2s linear;
+}
+.modal-card-sm { width: 540px; }
+.debug-hint {
+    font-size: 13px;
+    line-height: 1.55;
+    color: #94a3b8;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 10px;
+    padding: 10px 12px;
+}
+.debug-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+.debug-grid .dock-btn { padding: 10px 12px; border-radius: 10px; }
+
+/* Keep #sceneGameplay mounted & visibly composited underneath #sceneResults so
+   Headless Chromium NEVER suspends/freezes <video> frame decoding during the 5s ranking showcase! */
+#sceneGameplay.under-results { pointer-events: none; }
+#sceneResults {
+    position: absolute;
+    top: 78px;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 25;
+    background:
+        radial-gradient(circle at 50% 0%, rgba(168, 85, 247, 0.22), transparent 58%),
+        linear-gradient(180deg, #060917 0%, #0c1229 52%, #050814 100%);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(18px) scale(0.985);
+    transition: opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1), transform 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+}
+#sceneResults.results-visible {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
 }

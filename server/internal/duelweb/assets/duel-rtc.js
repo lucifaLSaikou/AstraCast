@@ -368,6 +368,8 @@
             this.onStatus = options.onStatus || (() => {});
             this.onRoomState = options.onRoomState || (() => {});
             this.onDuelState = options.onDuelState || (() => {});
+            this.onDuelCommand = options.onDuelCommand || (() => {});
+            this.onDuelNotice = options.onDuelNotice || (() => {});
             this.onStreamMedia = options.onStreamMedia || (() => {});
             this.onStreamRemoved = options.onStreamRemoved || (() => {});
             this.onError = options.onError || (() => {});
@@ -456,6 +458,10 @@
             return this.send('duel.reset', { clearSong }, randId('rst'));
         }
 
+        sendDuelNotice(payload) {
+            return this.send('duel.notice', payload, randId('ntc'));
+        }
+
         _handle(env) {
             const { type, payload } = env;
             switch (type) {
@@ -478,6 +484,12 @@
                     break;
                 case 'duel.state':
                     if (payload) this.onDuelState(payload);
+                    break;
+                case 'duel.command':
+                    if (payload) this.onDuelCommand(payload);
+                    break;
+                case 'duel.notice':
+                    if (payload) this.onDuelNotice(payload);
                     break;
                 case 'webrtc.offer':
                     if (payload && payload.role === 'subscribe') {

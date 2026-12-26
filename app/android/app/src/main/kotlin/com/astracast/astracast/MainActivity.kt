@@ -1,11 +1,17 @@
 package com.astracast.astracast
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
     private val captureChannel = "com.astracast/capture"
+    private val notifReqCode = 47791
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -30,6 +36,30 @@ class MainActivity : FlutterActivity() {
                     }
                     "stopScreenCapture" -> {
                         AstraScreenCaptureService.stop(this)
+                        result.success(true)
+                    }
+                    "requestNotificationPermission" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                this,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (!granted) {
+                                ActivityCompat.requestPermissions(
+                                    this,
+                                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                    notifReqCode
+                                )
+                            }
+                            result.success(granted)
+                        } else {
+                            result.success(true)
+                        }
+                    }
+                    "showDuelNotice" -> {
+                        val title = call.argument<String>("title") ?: "AstroDX 赛场提示"
+                        val body = call.argument<String>("body") ?: ""
+                        AstraScreenCaptureService.postDuelAlert(this, title, body)
                         result.success(true)
                     }
                     else -> result.notImplemented()
