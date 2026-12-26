@@ -409,6 +409,7 @@ type delayedSamplePacer struct {
 	onRequestIDR func()
 
 	mu           sync.Mutex
+	writeMu      sync.Mutex // serializes p.track.WriteSample across ReplayLastKeyframe and flushDue
 	closed       bool
 	targetDelay  time.Duration
 	buf          []timedSample
@@ -509,10 +510,12 @@ func (p *delayedSamplePacer) ReplayLastKeyframe() {
 	copy(kf, p.lastKF)
 	p.mu.Unlock()
 
+	p.writeMu.Lock()
 	_ = p.track.WriteSample(media.Sample{
 		Data:     kf,
 		Duration: time.Second / 30,
 	})
+	p.writeMu.Unlock()
 }
 
 func (p *delayedSamplePacer) signal() {
@@ -613,12 +616,16 @@ func (p *delayedSamplePacer) flushDue() {
 		p.onRequestIDR()
 	}
 
-	for _, item := range toEmit {
-		if err := p.track.WriteSample(media.Sample{
-			Data:     item.data,
-			Duration: item.duration,
-		}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
-			log.Printf("[sfu-sync] stream %s write delayed sample err: %v", p.streamID, err)
+	if len(toEmit) > 0 {
+		p.writeMu.Lock()
+		for _, item := range toEmit {
+			if err := p.track.WriteSample(media.Sample{
+				Data:     item.data,
+				Duration: item.duration,
+			}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+				log.Printf("[sfu-sync] stream %s write delayed sample err: %v", p.streamID, err)
+			}
 		}
+		p.writeMu.Unlock()
 	}
 }

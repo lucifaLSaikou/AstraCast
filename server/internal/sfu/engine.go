@@ -106,6 +106,7 @@ type Stream struct {
 	OnAudioReady     func(codec string)
 
 	mu             sync.RWMutex
+	sampleWriteMu  sync.Mutex // serializes TrackLocalStaticSample.WriteSample (Pion H264Payloader is not goroutine-safe)
 	closed         bool
 	pubPC          *webrtc.PeerConnection
 	pubSSRC        webrtc.SSRC
@@ -439,10 +440,13 @@ func (s *Stream) WriteNativeFrame(frame ingest.EncodedFrame) {
 	if sp != nil {
 		sp.Push(data, frame)
 	}
-	if err := track.WriteSample(media.Sample{
+	s.sampleWriteMu.Lock()
+	err := track.WriteSample(media.Sample{
 		Data:     data,
 		Duration: frame.Duration,
-	}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+	})
+	s.sampleWriteMu.Unlock()
+	if err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		log.Printf("[sfu] stream %s write sample error: %v", s.ID, err)
 	}
 }
@@ -462,18 +466,22 @@ func (s *Stream) ReplayCachedKeyframe() {
 	sp := s.samplePacer
 	s.mu.RUnlock()
 
+	s.sampleWriteMu.Lock()
 	_ = track.WriteSample(media.Sample{
 		Data:     kf,
 		Duration: time.Second / 30,
 	})
+	s.sampleWriteMu.Unlock()
 	if sp != nil {
 		sp.SeedKeyframe(kf)
 		sp.ReplayLastKeyframe()
 	} else if syncTrack != nil {
+		s.sampleWriteMu.Lock()
 		_ = syncTrack.WriteSample(media.Sample{
 			Data:     kf,
 			Duration: time.Second / 30,
 		})
+		s.sampleWriteMu.Unlock()
 	}
 }
 
