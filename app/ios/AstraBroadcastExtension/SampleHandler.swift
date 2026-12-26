@@ -1,3 +1,4 @@
+import AudioToolbox
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -7,6 +8,7 @@ import UserNotifications
 import VideoToolbox
 
 private struct NoticePayload: Decodable {
+  let id: String?
   let title: String
   let body: String
 }
@@ -19,6 +21,324 @@ private struct BroadcastConfig: Decodable {
   let height: Int
   let fps: Int
   let bitrateKbps: Int
+  let captureAudio: Bool?
+}
+
+/// Low-memory (<2 MB) ReplayKit `.audioApp` -> 48kHz Stereo 16-bit LE PCM -> Opus encoder.
+/// Handles arbitrary ReplayKit ASBD layouts (Big-Endian Int16, Little-Endian Float32, 44.1/48kHz, mono/stereo).
+/// Falls back cleanly to raw 3840-byte PCM16 frames (`codecId=3`) if AudioToolbox Opus is unavailable.
+private final class ReplayKitOpusEncoder {
+  private let targetSampleRate: Double = 48000.0
+  private let targetChannels: UInt32 = 2
+  private let frameSamples: Int = 960 // 20ms at 48kHz
+  private let frameBytes: Int = 960 * 2 * 2 // 3840 bytes (Int16 stereo)
+  private let maxPcmBufferBytes: Int = 64 * 1024 // strict extension RAM guard
+
+  private var pcmConverter: AudioConverterRef?
+  private var opusConverter: AudioConverterRef?
+  private var lastInputASBD = AudioStreamBasicDescription()
+  private var hasInputASBD = false
+  private var pcmAccumulator = Data()
+  private var opusOutCapacity: Int = 4096
+
+  private final class PullBufferState {
+    var data: Data
+    var offset: Int = 0
+    let bytesPerPacket: UInt32
+    let channels: UInt32
+    let isNonInterleaved: Bool
+    var channelSlices: [Data]
+
+    init(data: Data, bytesPerPacket: UInt32, channels: UInt32, isNonInterleaved: Bool) {
+      self.data = data
+      self.bytesPerPacket = max(1, bytesPerPacket)
+      self.channels = max(1, channels)
+      self.isNonInterleaved = isNonInterleaved
+      self.channelSlices = []
+      if isNonInterleaved && channels > 1 && data.count >= Int(channels) {
+        let chLen = data.count / Int(channels)
+        for c in 0..<Int(channels) {
+          let start = c * chLen
+          self.channelSlices.append(data.subdata(in: start..<(start + chLen)))
+        }
+      }
+    }
+  }
+
+  private func makeTargetPcmASBD() -> AudioStreamBasicDescription {
+    return AudioStreamBasicDescription(
+      mSampleRate: targetSampleRate,
+      mFormatID: kAudioFormatLinearPCM,
+      mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+      mBytesPerPacket: 4,
+      mFramesPerPacket: 1,
+      mBytesPerFrame: 4,
+      mChannelsPerFrame: targetChannels,
+      mBitsPerChannel: 16,
+      mReserved: 0
+    )
+  }
+
+  private func sameInputASBD(_ a: AudioStreamBasicDescription, _ b: AudioStreamBasicDescription) -> Bool {
+    return a.mSampleRate == b.mSampleRate &&
+      a.mFormatID == b.mFormatID &&
+      a.mFormatFlags == b.mFormatFlags &&
+      a.mBytesPerPacket == b.mBytesPerPacket &&
+      a.mBytesPerFrame == b.mBytesPerFrame &&
+      a.mChannelsPerFrame == b.mChannelsPerFrame &&
+      a.mBitsPerChannel == b.mBitsPerChannel
+  }
+
+  private func ensureConverters(for srcASBD: AudioStreamBasicDescription) -> Bool {
+    var src = srcASBD
+    if src.mFormatID != kAudioFormatLinearPCM { return false }
+    if pcmConverter == nil || !hasInputASBD || !sameInputASBD(lastInputASBD, src) {
+      if let old = pcmConverter {
+        AudioConverterDispose(old)
+        pcmConverter = nil
+      }
+      var dst = makeTargetPcmASBD()
+      var created: AudioConverterRef?
+      let s = AudioConverterNew(&src, &dst, &created)
+      guard s == noErr, let conv = created else { return false }
+      pcmConverter = conv
+      lastInputASBD = src
+      hasInputASBD = true
+    }
+
+    if opusConverter == nil {
+      var pcmIn = makeTargetPcmASBD()
+      var opusOut = AudioStreamBasicDescription(
+        mSampleRate: targetSampleRate,
+        mFormatID: kAudioFormatOpus,
+        mFormatFlags: 0,
+        mBytesPerPacket: 0,
+        mFramesPerPacket: UInt32(frameSamples),
+        mBytesPerFrame: 0,
+        mChannelsPerFrame: targetChannels,
+        mBitsPerChannel: 0,
+        mReserved: 0
+      )
+      var created: AudioConverterRef?
+      if AudioConverterNew(&pcmIn, &opusOut, &created) == noErr, let conv = created {
+        var bitrate: UInt32 = 96000
+        AudioConverterSetProperty(
+          conv,
+          kAudioConverterEncodeBitRate,
+          UInt32(MemoryLayout<UInt32>.size),
+          &bitrate
+        )
+        var maxPkt: UInt32 = 0
+        var propSize = UInt32(MemoryLayout<UInt32>.size)
+        if AudioConverterGetProperty(
+          conv,
+          kAudioConverterPropertyMaximumOutputPacketSize,
+          &propSize,
+          &maxPkt
+        ) == noErr && maxPkt > 0 {
+          opusOutCapacity = Int(max(4096, maxPkt))
+        }
+        opusConverter = conv
+      }
+    }
+    return true
+  }
+
+  /// Processes one ReplayKit `.audioApp` sample buffer and returns encoded packets `(codecId, data)`.
+  func process(_ sampleBuffer: CMSampleBuffer) -> [(codecId: UInt8, payload: Data)] {
+    guard let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+          let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) else {
+      return []
+    }
+    let srcASBD = asbdPtr.pointee
+    guard ensureConverters(for: srcASBD), let pcmConv = pcmConverter else { return [] }
+
+    guard let blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer) else { return [] }
+    let totalLen = CMBlockBufferGetDataLength(blockBuf)
+    guard totalLen > 0 && totalLen <= 1024 * 1024 else { return [] }
+
+    var rawData = Data(count: totalLen)
+    let copyStatus = rawData.withUnsafeMutableBytes { rawPtr -> OSStatus in
+      guard let base = rawPtr.baseAddress else { return -1 }
+      return CMBlockBufferCopyDataBytes(blockBuf, atOffset: 0, dataLength: totalLen, destination: base)
+    }
+    guard copyStatus == kCMBlockBufferNoErr else { return [] }
+
+    let isNonInterleaved = (srcASBD.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+    let numSamplesIn = CMSampleBufferGetNumSamples(sampleBuffer)
+    let bytesPerPkt = max(1, srcASBD.mBytesPerPacket > 0 ? srcASBD.mBytesPerPacket : (srcASBD.mBitsPerChannel / 8) * (isNonInterleaved ? 1 : max(1, srcASBD.mChannelsPerFrame)))
+
+    let pullState = PullBufferState(
+      data: rawData,
+      bytesPerPacket: bytesPerPkt,
+      channels: srcASBD.mChannelsPerFrame,
+      isNonInterleaved: isNonInterleaved
+    )
+
+    let outFramesEst = max(256, Int(ceil(Double(max(1, numSamplesIn)) * (targetSampleRate / max(8000.0, srcASBD.mSampleRate)))) + 64)
+    let outBytesCap = outFramesEst * 4
+    var pcmChunk = Data(count: outBytesCap)
+    var ioOutPackets = UInt32(outFramesEst)
+
+    let pcmProc: AudioConverterComplexInputDataProc = { _, ioNumberDataPackets, ioData, _, inUserData in
+      guard let ptr = inUserData else {
+        ioNumberDataPackets.pointee = 0
+        return noErr
+      }
+      let st = Unmanaged<PullBufferState>.fromOpaque(ptr).takeUnretainedValue()
+      let availBytes: Int
+      if st.isNonInterleaved && !st.channelSlices.isEmpty {
+        availBytes = st.channelSlices[0].count - st.offset
+      } else {
+        availBytes = st.data.count - st.offset
+      }
+      let availPkts = UInt32(max(0, availBytes) / Int(st.bytesPerPacket))
+      if availPkts == 0 {
+        ioNumberDataPackets.pointee = 0
+        return noErr
+      }
+      let toGive = min(ioNumberDataPackets.pointee, availPkts)
+      let bytesToGive = Int(toGive) * Int(st.bytesPerPacket)
+      if st.isNonInterleaved && !st.channelSlices.isEmpty {
+        let abl = UnsafeMutableAudioBufferListPointer(ioData)
+        for c in 0..<min(abl.count, st.channelSlices.count) {
+          st.channelSlices[c].withUnsafeBytes { buf in
+            abl[c].mNumberChannels = 1
+            abl[c].mDataByteSize = UInt32(bytesToGive)
+            abl[c].mData = buf.baseAddress.map { UnsafeMutableRawPointer(mutating: $0.advanced(by: st.offset)) }
+          }
+        }
+      } else {
+        st.data.withUnsafeBytes { buf in
+          ioData.pointee.mNumberBuffers = 1
+          ioData.pointee.mBuffers.mNumberChannels = st.channels
+          ioData.pointee.mBuffers.mDataByteSize = UInt32(bytesToGive)
+          ioData.pointee.mBuffers.mData = buf.baseAddress.map { UnsafeMutableRawPointer(mutating: $0.advanced(by: st.offset)) }
+        }
+      }
+      st.offset += bytesToGive
+      ioNumberDataPackets.pointee = toGive
+      return noErr
+    }
+
+    let userPtr = Unmanaged.passUnretained(pullState).toOpaque()
+    var gotPcmBytes = 0
+    let status = pcmChunk.withUnsafeMutableBytes { outPtr -> OSStatus in
+      var outABL = AudioBufferList(
+        mNumberBuffers: 1,
+        mBuffers: AudioBuffer(
+          mNumberChannels: targetChannels,
+          mDataByteSize: UInt32(outBytesCap),
+          mData: outPtr.baseAddress
+        )
+      )
+      let s = AudioConverterFillComplexBuffer(
+        pcmConv,
+        pcmProc,
+        userPtr,
+        &ioOutPackets,
+        &outABL,
+        nil
+      )
+      gotPcmBytes = Int(ioOutPackets) * 4
+      return s
+    }
+
+    if (status == noErr || gotPcmBytes > 0) && gotPcmBytes > 0 {
+      pcmAccumulator.append(pcmChunk.prefix(gotPcmBytes))
+      if pcmAccumulator.count > maxPcmBufferBytes {
+        let drop = pcmAccumulator.count - maxPcmBufferBytes
+        pcmAccumulator.removeSubrange(0..<drop)
+      }
+    }
+
+    var results: [(codecId: UInt8, payload: Data)] = []
+    while pcmAccumulator.count >= frameBytes {
+      let frameData = Data(pcmAccumulator.prefix(frameBytes))
+      pcmAccumulator.removeSubrange(0..<frameBytes)
+      if let opusPkt = encodeOpusFrame(frameData) {
+        results.append((2, opusPkt)) // CodecOpus = 2
+      } else {
+        results.append((3, frameData)) // CodecPCM16 = 3 (server transcodes via pure-Go Opus)
+      }
+    }
+    return results
+  }
+
+  private func encodeOpusFrame(_ pcmFrame: Data) -> Data? {
+    guard let conv = opusConverter else { return nil }
+    let pull = PullBufferState(data: pcmFrame, bytesPerPacket: 4, channels: targetChannels, isNonInterleaved: false)
+    let userPtr = Unmanaged.passUnretained(pull).toOpaque()
+
+    let inProc: AudioConverterComplexInputDataProc = { _, ioNumberDataPackets, ioData, _, inUserData in
+      guard let ptr = inUserData else {
+        ioNumberDataPackets.pointee = 0
+        return noErr
+      }
+      let st = Unmanaged<PullBufferState>.fromOpaque(ptr).takeUnretainedValue()
+      let rem = st.data.count - st.offset
+      let avail = UInt32(max(0, rem) / 4)
+      if avail == 0 {
+        ioNumberDataPackets.pointee = 0
+        return noErr
+      }
+      let give = min(ioNumberDataPackets.pointee, avail)
+      let bytes = Int(give) * 4
+      st.data.withUnsafeBytes { buf in
+        ioData.pointee.mNumberBuffers = 1
+        ioData.pointee.mBuffers.mNumberChannels = st.channels
+        ioData.pointee.mBuffers.mDataByteSize = UInt32(bytes)
+        ioData.pointee.mBuffers.mData = buf.baseAddress.map { UnsafeMutableRawPointer(mutating: $0.advanced(by: st.offset)) }
+      }
+      st.offset += bytes
+      ioNumberDataPackets.pointee = give
+      return noErr
+    }
+
+    var outBuf = Data(count: opusOutCapacity)
+    var outPackets: UInt32 = 1
+    var pktDesc = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: UInt32(frameSamples), mDataByteSize: 0)
+    let status = outBuf.withUnsafeMutableBytes { outPtr -> OSStatus in
+      var outABL = AudioBufferList(
+        mNumberBuffers: 1,
+        mBuffers: AudioBuffer(
+          mNumberChannels: targetChannels,
+          mDataByteSize: UInt32(opusOutCapacity),
+          mData: outPtr.baseAddress
+        )
+      )
+      return AudioConverterFillComplexBuffer(
+        conv,
+        inProc,
+        userPtr,
+        &outPackets,
+        &outABL,
+        &pktDesc
+      )
+    }
+
+    guard status == noErr, outPackets > 0, pktDesc.mDataByteSize > 0 else {
+      return nil
+    }
+    return Data(outBuf.prefix(Int(pktDesc.mDataByteSize)))
+  }
+
+  func invalidate() {
+    if let c = pcmConverter {
+      AudioConverterDispose(c)
+      pcmConverter = nil
+    }
+    if let c = opusConverter {
+      AudioConverterDispose(c)
+      opusConverter = nil
+    }
+    pcmAccumulator.removeAll(keepingCapacity: false)
+    hasInputASBD = false
+  }
+
+  deinit {
+    invalidate()
+  }
 }
 
 @available(iOS 16.0, *)
@@ -119,6 +439,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
   private let localConfigPort: UInt16 = 47891
 
   private let pipelineQueue = DispatchQueue(label: "com.astracast.broadcast.pipeline", qos: .userInteractive)
+  private let audioQueue = DispatchQueue(label: "com.astracast.broadcast.audio", qos: .userInitiated)
   private let ctrlQueue = DispatchQueue(label: "com.astracast.broadcast.ctrl", qos: .utility)
 
   private let stateLock = NSLock()
@@ -127,6 +448,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
   private var config: BroadcastConfig?
   private var socketFD: Int32 = -1
   private var _stopped = false
+  private var captureAudioEnabled = true
+  private let audioEncoder = ReplayKitOpusEncoder()
+  private var recentNoticeKeys: [String: TimeInterval] = [:]
 
   // VideoToolbox H.264 encoder state (accessed on pipelineQueue)
   private var compressionSession: VTCompressionSession?
@@ -160,6 +484,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         self.targetFps = max(15, min(60, cfg.fps))
         self.currentBitrateKbps = max(800, min(20000, cfg.bitrateKbps))
         self.maxLongEdge = max(640, min(1920, max(cfg.width, cfg.height)))
+        self.captureAudioEnabled = cfg.captureAudio ?? true
 
         let connRes = self.connectIngestServer(host: cfg.host, port: cfg.port, token: cfg.token)
         guard connRes.ok else {
@@ -186,12 +511,39 @@ final class SampleHandler: RPBroadcastSampleHandler {
       self.teardownEncoder()
       self.teardownRotator()
     }
+    audioQueue.sync {
+      self.audioEncoder.invalidate()
+    }
   }
 
   override func processSampleBuffer(
     _ sampleBuffer: CMSampleBuffer,
     with sampleBufferType: RPSampleBufferType
   ) {
+    if sampleBufferType == .audioApp {
+      guard captureAudioEnabled,
+            !isBroadcastStopped(),
+            currentSocketFD() >= 0,
+            CMSampleBufferIsValid(sampleBuffer) else {
+        return
+      }
+      audioQueue.sync {
+        autoreleasepool {
+          let packets = self.audioEncoder.process(sampleBuffer)
+          for pkt in packets {
+            if !self.sendAstrFrame(
+              payload: pkt.payload,
+              flags: 0x04, // FlagAudio
+              codecId: pkt.codecId,
+              durationUs: 20000
+            ) {
+              break
+            }
+          }
+        }
+      }
+      return
+    }
     guard sampleBufferType == .video else { return }
     guard CMSampleBufferIsValid(sampleBuffer) else { return }
     guard let srcPixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -625,12 +977,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
     return (true, 0)
   }
 
-  private func sendAstrFrame(payload: Data, isKeyframe: Bool, durationUs: UInt32) -> Bool {
+  private func sendAstrFrame(
+    payload: Data,
+    isKeyframe: Bool = false,
+    flags: UInt8? = nil,
+    codecId: UInt8 = 0,
+    durationUs: UInt32
+  ) -> Bool {
+    let effFlags = flags ?? UInt8(isKeyframe ? 1 : 0)
     var header = Data(count: 16)
     header.withUnsafeMutableBytes { raw in
       raw.storeBytes(of: UInt32(0x41535452).littleEndian, toByteOffset: 0, as: UInt32.self)
-      raw.storeBytes(of: UInt8(isKeyframe ? 1 : 0), toByteOffset: 4, as: UInt8.self)
-      raw.storeBytes(of: UInt8(0), toByteOffset: 5, as: UInt8.self) // 0 = H264
+      raw.storeBytes(of: effFlags, toByteOffset: 4, as: UInt8.self)
+      raw.storeBytes(of: codecId, toByteOffset: 5, as: UInt8.self)
       raw.storeBytes(of: UInt16(0), toByteOffset: 6, as: UInt16.self)
       raw.storeBytes(of: UInt32(payload.count).littleEndian, toByteOffset: 8, as: UInt32.self)
       raw.storeBytes(of: durationUs.littleEndian, toByteOffset: 12, as: UInt32.self)
@@ -667,13 +1026,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
             self.currentBitrateKbps = max(600, min(self.config?.bitrateKbps ?? 12000, kbps))
             self.applyEncoderBitrate(sess, kbps: self.currentBitrateKbps)
           }
-        } else if cmd == 0x4E { // 'N' + uint16 LE len + UTF-8 JSON {"title","body"} = Duel Stage Banner
+        } else if cmd == 0x4E { // 'N' + uint16 LE len + UTF-8 JSON {"id","title","body"} = Duel Stage Banner
           guard let hdr = self.readExact(fd: fd, count: 2) else { return }
           let jsonLen = Int(UInt16(hdr[0]) | (UInt16(hdr[1]) << 8))
           guard jsonLen > 0 && jsonLen <= 4096 else { continue }
           guard let jsonBytes = self.readExact(fd: fd, count: jsonLen) else { return }
           if let notice = try? JSONDecoder().decode(NoticePayload.self, from: Data(jsonBytes)) {
-            self.postDuelStageNotification(title: notice.title, body: notice.body)
+            self.postDuelStageNotification(id: notice.id ?? "", title: notice.title, body: notice.body)
           }
         }
       }
@@ -694,15 +1053,33 @@ final class SampleHandler: RPBroadcastSampleHandler {
     return buf
   }
 
-  private func postDuelStageNotification(title: String, body: String) {
+  private func postDuelStageNotification(id: String, title: String, body: String) {
+    let now = ProcessInfo.processInfo.systemUptime
+    let dedupeKey = id.isEmpty ? "\(title)|\(body)" : id
+    stateLock.lock()
+    if let last = recentNoticeKeys[dedupeKey], (now - last) < 3.5 {
+      stateLock.unlock()
+      return
+    }
+    recentNoticeKeys[dedupeKey] = now
+    if recentNoticeKeys.count > 64 {
+      recentNoticeKeys = recentNoticeKeys.filter { (now - $0.value) < 10.0 }
+    }
+    stateLock.unlock()
+
     let content = UNMutableNotificationContent()
     content.title = title
     content.body = body
     content.sound = .default
+    if #available(iOS 15.0, *) {
+      content.interruptionLevel = .active
+    }
+    let identifier = id.isEmpty ? "astracast.duel.\(UUID().uuidString)" : "astracast.duel.\(id)"
+    let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.15, repeats: false)
     let req = UNNotificationRequest(
-      identifier: "astracast.duel.\(UUID().uuidString)",
+      identifier: identifier,
       content: content,
-      trigger: nil
+      trigger: trigger
     )
     UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
   }

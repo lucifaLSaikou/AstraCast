@@ -404,6 +404,8 @@
                 song,
                 difficulty: diff,
                 level: song.levels[diff] || cleanHintLv || '',
+                levels: { ...(song.levels || {}) },
+                charters: { ...(song.charters || {}) },
                 charter: song.charters[diff] || '',
                 coverUrl: song.hasCover ? `/api/duel/cover/${encodeURIComponent(song.id)}.jpg` : ''
             };
@@ -1588,9 +1590,10 @@
     }
 
     function _parseDiffName(text) {
-        const dm = String(text || '').match(/(Re[:\s]?Master|Master|Expert|Advanced|Basic)/i);
+        const cleaned = String(text || '').replace(/\s+/g, '');
+        const dm = cleaned.match(/(Re[:\-]?Master|Re[:\-]?M|Master|MAS|Expert|EXP|Advanced|ADV|Basic|BAS)/i);
         if (!dm) return '';
-        const rawD = dm[1].toLowerCase().replace(/\s+/g, '');
+        const rawD = dm[1].toLowerCase();
         if (rawD.startsWith('re')) return 'Re:Master';
         if (rawD.startsWith('mas')) return 'Master';
         if (rawD.startsWith('exp')) return 'Expert';
@@ -1716,6 +1719,8 @@
                     artist: match.song.artist,
                     difficulty: match.difficulty,
                     level: match.level || hintLevel,
+                    levels: { ...(match.levels || {}) },
+                    charters: { ...(match.charters || {}) },
                     charter: match.charter || '',
                     bpm: match.song.bpm,
                     coverUrl: match.coverUrl || ''
@@ -1726,23 +1731,26 @@
         const cleanTitle = (rawTitle.match(/[a-zA-Z0-9]/g) || []).length >= 4 ? rawTitle : '';
         const cleanArtist = (hintArtist.match(/[a-zA-Z0-9]/g) || []).length >= 3 ? hintArtist : '';
         // Only emit an unlisted custom-chart fallback when an actual readable title was captured
-        if (!cleanTitle) return null;
+        if (!cleanTitle && !hintDiff && !hintLevel) return null;
         return {
             source: 'RESULT_BACKFILL',
             fromCatalog: false,
-            chartId: 'CUSTOM_RES_' + normalizeChartTitle(cleanTitle).slice(0, 16),
+            diffOnly: !cleanTitle,
+            chartId: cleanTitle ? ('CUSTOM_RES_' + normalizeChartTitle(cleanTitle).slice(0, 16)) : '',
             chartType: hintChartType || 'CUSTOM',
             title: cleanTitle,
             artist: cleanArtist,
-            difficulty: hintDiff || 'Master',
+            difficulty: hintDiff || '',
             level: hintLevel || '',
+            levels: {},
+            charters: {},
             charter: '',
             bpm: '',
             coverUrl: ''
         };
     }
 
-    async function recognizeSongIntro(sourceEl, introBox, textWorker, catalog) {
+    async function recognizeSongIntro(sourceEl, introBox, textWorker, catalog, lockedCatalogSong = null) {
         if (!introBox) return null;
         const srcW = sourceEl.videoWidth || sourceEl.width || 0;
         const srcH = sourceEl.videoHeight || sourceEl.height || 0;
@@ -1784,6 +1792,44 @@
                     if (parsedD) hintDiff = parsedD;
                     const lm = pText.match(/(\d{1,2}(?:\.\d|\+)?)/);
                     if (lm) hintLevel = lm[1];
+                }
+
+                // If another player already locked the official song for this round,
+                // cross-check this player's difficulty & level directly against lockedCatalogSong.levels!
+                if (lockedCatalogSong && lockedCatalogSong.levels && Object.keys(lockedCatalogSong.levels).length > 0) {
+                    let resolvedDiff = hintDiff && lockedCatalogSong.levels[hintDiff] ? hintDiff : '';
+                    if (hintLevel) {
+                        for (const [dName, dLv] of Object.entries(lockedCatalogSong.levels)) {
+                            if (String(dLv).trim() === String(hintLevel).trim()) {
+                                resolvedDiff = dName;
+                                break;
+                            }
+                        }
+                    }
+                    if (!resolvedDiff && hintLevel) {
+                        const baseLv = String(hintLevel).replace('+', '').split('.')[0];
+                        const matches = Object.entries(lockedCatalogSong.levels).filter(([, dLv]) => String(dLv).split('.')[0] === baseLv);
+                        if (matches.length === 1) resolvedDiff = matches[0][0];
+                    }
+                    if (resolvedDiff) {
+                        return {
+                            source: 'DIFF_ONLY',
+                            fromCatalog: true,
+                            diffOnly: true,
+                            distance: 0.02,
+                            chartId: lockedCatalogSong.chartId || lockedCatalogSong.id || '',
+                            chartType: lockedCatalogSong.chartType || 'DX',
+                            title: lockedCatalogSong.title || '',
+                            artist: lockedCatalogSong.artist || '',
+                            difficulty: resolvedDiff,
+                            level: lockedCatalogSong.levels[resolvedDiff] || hintLevel || '',
+                            levels: { ...(lockedCatalogSong.levels || {}) },
+                            charters: { ...(lockedCatalogSong.charters || {}) },
+                            charter: (lockedCatalogSong.charters && lockedCatalogSong.charters[resolvedDiff]) || '',
+                            bpm: lockedCatalogSong.bpm || '',
+                            coverUrl: lockedCatalogSong.coverUrl || ''
+                        };
+                    }
                 }
 
                 const titleBox = {
@@ -1831,6 +1877,27 @@
             } catch (_) {}
         }
 
+        // Fast fallback when lockedCatalogSong is present even if OCR worker wasn't ready
+        if (lockedCatalogSong && lockedCatalogSong.levels && hintDiff && lockedCatalogSong.levels[hintDiff]) {
+            return {
+                source: 'DIFF_ONLY',
+                fromCatalog: true,
+                diffOnly: true,
+                distance: 0.05,
+                chartId: lockedCatalogSong.chartId || lockedCatalogSong.id || '',
+                chartType: lockedCatalogSong.chartType || 'DX',
+                title: lockedCatalogSong.title || '',
+                artist: lockedCatalogSong.artist || '',
+                difficulty: hintDiff,
+                level: lockedCatalogSong.levels[hintDiff] || hintLevel || '',
+                levels: { ...(lockedCatalogSong.levels || {}) },
+                charters: { ...(lockedCatalogSong.charters || {}) },
+                charter: (lockedCatalogSong.charters && lockedCatalogSong.charters[hintDiff]) || '',
+                bpm: lockedCatalogSong.bpm || '',
+                coverUrl: lockedCatalogSong.coverUrl || ''
+            };
+        }
+
         const match = catalog ? catalog.matchJacketCanvas(jCanvas, hintDiff, hintLevel, hintTitle, hintArtist, hintChartType) : null;
         if (match && match.matched) {
             return {
@@ -1844,6 +1911,8 @@
                 artist: match.song.artist,
                 difficulty: match.difficulty,
                 level: match.level || hintLevel,
+                levels: { ...(match.levels || {}) },
+                charters: { ...(match.charters || {}) },
                 charter: match.charter || hintCharter,
                 bpm: match.song.bpm,
                 coverUrl: match.coverUrl || jCanvas.toDataURL('image/jpeg', 0.80)
@@ -1851,6 +1920,7 @@
         }
 
         if (!hintTitle && !hintArtist && !hintDiff) return null;
+        const customLevels = (hintDiff && hintLevel) ? { [hintDiff]: hintLevel } : {};
         return {
             source: 'LIVE_INTRO_CAPTURE',
             fromCatalog: false,
@@ -1860,6 +1930,8 @@
             artist: hintArtist || '',
             difficulty: hintDiff || 'Master',
             level: hintLevel || '',
+            levels: customLevels,
+            charters: (hintDiff && hintCharter) ? { [hintDiff]: hintCharter } : {},
             charter: hintCharter || '',
             bpm: '',
             coverUrl: jCanvas.toDataURL('image/jpeg', 0.82)
@@ -3117,6 +3189,7 @@
             this.onStatus = options.onStatus || (() => {});
             this.hasOfficialSong = options.hasOfficialSong || (() => false);
             this.getCurrentSongMeta = options.getCurrentSongMeta || (() => null);
+            this.getLockedSong = options.getLockedSong || (() => null);
 
             this.numWorker = null;
             this.textWorker = null;
@@ -3199,6 +3272,10 @@
                     lastRoi: null,
                     lastEmittedRate: null,
                     lastEmitMs: 0,
+                    playerDiffLocked: false,
+                    playerDifficulty: '',
+                    playerLevel: '',
+                    playerChartType: '',
                     healthStatus: 'OK',
                     healthReason: '',
                     lastVideoValidMs: now,
@@ -3314,6 +3391,10 @@
                 st.staticSkipCount = 0;
                 st.lastEmittedRate = null;
                 st.lastEmitMs = 0;
+                st.playerDiffLocked = false;
+                st.playerDifficulty = '';
+                st.playerLevel = '';
+                st.playerChartType = '';
                 st.healthStatus = 'OK';
                 st.healthReason = '';
                 st.lastVideoValidMs = now;
@@ -3325,6 +3406,44 @@
 
         calibrateVisualSync(streamIds, existingDelaysMs = {}, options = {}) {
             return this.visualSync.calibrateVisualSync(streamIds, existingDelaysMs, options);
+        }
+
+        /** Tier 3 fallback sync for cross-difficulty no-audio streams based on 101.0% start timestamps. */
+        calibratePlayStartSync(streamIds, existingDelaysMs = {}) {
+            const active = (streamIds || []).filter(id => {
+                const st = this.states.get(id);
+                return st && st.playStartMs > 0;
+            });
+            if (active.length < 2) {
+                return { ok: false, reason: 'need_two_starts', message: '需至少 2 位选手进入游玩开始界面后进行开曲对齐' };
+            }
+            // Earliest playStartMs happened FIRST (ahead in time), so it needs MORE delay to wait for the latest player!
+            const rawTotal = {};
+            const latestStart = Math.max(...active.map(id => this.states.get(id).playStartMs));
+            for (const id of active) {
+                const diffFromLatest = Math.max(0, latestStart - this.states.get(id).playStartMs);
+                if (diffFromLatest > 10500) {
+                    return { ok: false, reason: 'start_gap_too_large', message: '起手时间差超过 10 秒，暂不自动强制对齐' };
+                }
+                rawTotal[id] = Math.round(diffFromLatest / 20) * 20;
+            }
+            const maxSpread = Math.max(...Object.values(rawTotal));
+            if (maxSpread < 120) {
+                // Already roughly synchronized — keep existing fine delays if any
+                return { ok: false, reason: 'already_aligned', message: '起手时间已基本一致' };
+            }
+            const delaysMs = {};
+            for (const id of active) {
+                const cur = Number(existingDelaysMs[id] || 0);
+                // Only use playStartMs when stream has no prior fine delay calibration
+                delaysMs[id] = Math.max(0, Math.min(11500, cur > 0 ? cur : rawTotal[id]));
+            }
+            return {
+                ok: true,
+                method: 'PLAY_START_FALLBACK',
+                delaysMs,
+                message: `跨难度起手时刻粗同步完成（最大补偿 +${(maxSpread / 1000).toFixed(2)}s）`
+            };
         }
 
         /** Freezes a crisp copy of the brief Intro Loading screen before it disappears into gameplay! */
@@ -3347,16 +3466,27 @@
                 if (!this.textWorker) {
                     await this.ensureReady().catch(() => {});
                 }
+                const lockedSong = this.getLockedSong ? this.getLockedSong() : null;
+                const useLocked = (this._isRoundSongHighConfidence() && lockedSong && lockedSong.levels)
+                    ? lockedSong
+                    : null;
                 const song = await this._withOcrLock(() =>
-                    recognizeSongIntro(snapCanvas, introBox, this.textWorker, this.catalog)
+                    recognizeSongIntro(snapCanvas, introBox, this.textWorker, this.catalog, useLocked)
                 );
                 if (song) {
                     this.lastSongDetectedTs = Date.now();
-                    if (!this.roundSongMeta || (!this.roundSongMeta.fromCatalog && song.fromCatalog) ||
-                        (song.fromCatalog && typeof song.distance === 'number' && song.distance < (this.roundSongMeta.distance ?? 99))) {
+                    const st = this._getOrCreateState(sid);
+                    if (song.difficulty) {
+                        st.playerDifficulty = song.difficulty;
+                        st.playerLevel = song.level || '';
+                        st.playerChartType = song.chartType || '';
+                        st.playerDiffLocked = true;
+                    }
+                    if (!song.diffOnly && (!this.roundSongMeta || (!this.roundSongMeta.fromCatalog && song.fromCatalog) ||
+                        (song.fromCatalog && typeof song.distance === 'number' && song.distance < (this.roundSongMeta.distance ?? 99)))) {
                         this.roundSongMeta = { fromCatalog: Boolean(song.fromCatalog), distance: song.distance ?? 0.5, chartId: song.chartId };
                     }
-                    this.onSongDetected(song, playerName);
+                    this.onSongDetected(song, playerName, sid);
                 }
             } catch (_) {}
         }
@@ -3482,9 +3612,10 @@
                         this.visualSync.sampleStream(sid, item.element, st.anchor);
                     }
 
-                    // Multi-player intro redundancy: per-stream cooldown (1600ms) so if one player's stream stutters
-                    // or yields a custom/low-confidence match, another player's intro still runs and upgrades it!
-                    if (runIntroProbe && st.state !== 'PLAYING' && st.state !== 'RESULT' && (now - st.lastIntroTs > 1600) && !this._isRoundSongHighConfidence()) {
+                    // Multi-player intro redundancy + per-player difficulty recognition:
+                    // Even after the official song is locked by Player 1, continue scanning P2/P3/P4...
+                    // during their Intro screen until every player's own difficulty is locked!
+                    if (runIntroProbe && st.state !== 'PLAYING' && st.state !== 'RESULT' && (now - st.lastIntroTs > 1400) && (!this._isRoundSongHighConfidence() || !st.playerDiffLocked)) {
                         const lowRes = captureLowResFrame(item.element, 320);
                         if (lowRes && !detectResultCard(lowRes)) {
                             const introBox = detectIntroCard(lowRes);
@@ -3675,17 +3806,27 @@
                                         st.pendingResult = null;
                                         st.pendingAch = null;
                                         // Emit result FIRST so ranking jumps in <1s without waiting on header OCR!
-                                        this.onResultDetected(sid, item.playerName, res);
-                                        if (this.textWorker && !this._isRoundSongHighConfidence()) {
+                                        this.onResultDetected(sid, item.playerName, {
+                                            ...res,
+                                            difficulty: st.playerDifficulty || '',
+                                            level: st.playerLevel || ''
+                                        });
+                                        if (this.textWorker && (!this._isRoundSongHighConfidence() || !st.playerDiffLocked)) {
                                             try {
                                                 const backSong = await this._withOcrLock(() =>
                                                     recognizeResultHeaderSong(item.element, cardBox, this.numWorker, this.textWorker, this.catalog)
                                                 );
                                                 if (backSong) {
-                                                    if (backSong.fromCatalog && (typeof backSong.distance === 'number' ? backSong.distance : 0.2) < (this.roundSongMeta?.distance ?? 99)) {
+                                                    if (backSong.difficulty) {
+                                                        st.playerDifficulty = backSong.difficulty;
+                                                        st.playerLevel = backSong.level || st.playerLevel;
+                                                        st.playerChartType = backSong.chartType || st.playerChartType;
+                                                        st.playerDiffLocked = true;
+                                                    }
+                                                    if (!backSong.diffOnly && backSong.fromCatalog && (typeof backSong.distance === 'number' ? backSong.distance : 0.2) < (this.roundSongMeta?.distance ?? 99)) {
                                                         this.roundSongMeta = { fromCatalog: true, distance: backSong.distance ?? 0.05, chartId: backSong.chartId };
                                                     }
-                                                    this.onSongDetected(backSong, item.playerName);
+                                                    this.onSongDetected(backSong, item.playerName, sid);
                                                 }
                                             } catch (_) {}
                                         }
@@ -3728,18 +3869,28 @@
                             st.lastEmittedRate = null;
                             this.onScreenState(sid, 'INTRO', 0);
                         }
-                        if (now - st.lastIntroTs > 1600 && !this._isRoundSongHighConfidence()) {
+                        if (now - st.lastIntroTs > 1400 && (!this._isRoundSongHighConfidence() || !st.playerDiffLocked)) {
                             st.lastIntroTs = now;
+                            const lockedSong = this.getLockedSong ? this.getLockedSong() : null;
+                            const useLocked = (this._isRoundSongHighConfidence() && lockedSong && lockedSong.levels)
+                                ? lockedSong
+                                : null;
                             const song = await this._withOcrLock(() =>
-                                recognizeSongIntro(item.element, introBox, this.textWorker, this.catalog)
+                                recognizeSongIntro(item.element, introBox, this.textWorker, this.catalog, useLocked)
                             );
                             if (song) {
                                 this.lastSongDetectedTs = now;
-                                if (!this.roundSongMeta || (!this.roundSongMeta.fromCatalog && song.fromCatalog) ||
-                                    (song.fromCatalog && typeof song.distance === 'number' && song.distance < (this.roundSongMeta.distance ?? 99))) {
+                                if (song.difficulty) {
+                                    st.playerDifficulty = song.difficulty;
+                                    st.playerLevel = song.level || '';
+                                    st.playerChartType = song.chartType || '';
+                                    st.playerDiffLocked = true;
+                                }
+                                if (!song.diffOnly && (!this.roundSongMeta || (!this.roundSongMeta.fromCatalog && song.fromCatalog) ||
+                                    (song.fromCatalog && typeof song.distance === 'number' && song.distance < (this.roundSongMeta.distance ?? 99)))) {
                                     this.roundSongMeta = { fromCatalog: Boolean(song.fromCatalog), distance: song.distance ?? 0.5, chartId: song.chartId };
                                 }
-                                this.onSongDetected(song, item.playerName);
+                                this.onSongDetected(song, item.playerName, sid);
                             }
                         }
                         continue;

@@ -57,6 +57,32 @@ import UserNotifications
           true
         )
         result(true)
+      case "checkNotificationPermission":
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+          let status: String
+          switch settings.authorizationStatus {
+          case .authorized, .provisional, .ephemeral:
+            status = "granted"
+          case .denied:
+            status = "denied"
+          case .notDetermined:
+            status = "not_determined"
+          @unknown default:
+            status = "not_determined"
+          }
+          DispatchQueue.main.async {
+            result(status)
+          }
+        }
+      case "openNotificationSettings":
+        DispatchQueue.main.async {
+          if let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            result(true)
+          } else {
+            result(false)
+          }
+        }
       case "requestNotificationPermission":
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
           DispatchQueue.main.async {
@@ -65,9 +91,10 @@ import UserNotifications
         }
       case "showDuelNotice":
         let args = call.arguments as? [String: Any]
+        let id = (args?["id"] as? String) ?? ""
         let title = (args?["title"] as? String) ?? "AstroDX 赛场提示"
         let body = (args?["body"] as? String) ?? ""
-        self.postLocalDuelNotice(title: title, body: body)
+        self.postLocalDuelNotice(id: id, title: title, body: body)
         result(true)
       default:
         result(FlutterMethodNotImplemented)
@@ -75,15 +102,32 @@ import UserNotifications
     }
   }
 
-  private func postLocalDuelNotice(title: String, body: String) {
+  private var recentNoticeKeys: [String: TimeInterval] = [:]
+
+  private func postLocalDuelNotice(id: String, title: String, body: String) {
+    let now = ProcessInfo.processInfo.systemUptime
+    let dedupeKey = id.isEmpty ? "\(title)|\(body)" : id
+    if let last = recentNoticeKeys[dedupeKey], (now - last) < 3.5 {
+      return
+    }
+    recentNoticeKeys[dedupeKey] = now
+    if recentNoticeKeys.count > 64 {
+      recentNoticeKeys = recentNoticeKeys.filter { (now - $0.value) < 10.0 }
+    }
+
     let content = UNMutableNotificationContent()
     content.title = title
     content.body = body
     content.sound = .default
+    if #available(iOS 15.0, *) {
+      content.interruptionLevel = .active
+    }
+    let identifier = id.isEmpty ? "astracast.duel.\(UUID().uuidString)" : "astracast.duel.\(id)"
+    let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.12, repeats: false)
     let req = UNNotificationRequest(
-      identifier: "astracast.duel.\(UUID().uuidString)",
+      identifier: identifier,
       content: content,
-      trigger: nil
+      trigger: trigger
     )
     UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
   }

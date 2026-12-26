@@ -105,36 +105,41 @@ type Stream struct {
 	OnViewerCount    func(count int)
 	OnAudioReady     func(codec string)
 
-	mu             sync.RWMutex
-	sampleWriteMu  sync.Mutex // serializes TrackLocalStaticSample.WriteSample (Pion H264Payloader is not goroutine-safe)
-	closed         bool
-	pubPC          *webrtc.PeerConnection
-	pubSSRC        webrtc.SSRC
-	rtpTrack       *webrtc.TrackLocalStaticRTP
-	sampleTrack    *webrtc.TrackLocalStaticSample
-	audioRtpTrack  *webrtc.TrackLocalStaticRTP
-	expectAudio    bool
-	trackReadyCh   chan struct{}
-	trackReadySet  bool
-	audioReadyCh   chan struct{}
-	audioReadySet  bool
-	subscribers    map[string]*subscriberSession // peerID -> session
-	lastPLI        time.Time
-	lastREMB       time.Time
-	cachedConfig   []byte // cached Annex-B SPS/PPS for native_ingest
-	cachedKeyframe []byte // cached latest SPS+PPS+IDR for instant first frame on static screens
+	mu               sync.RWMutex
+	sampleWriteMu    sync.Mutex // serializes TrackLocalStaticSample.WriteSample (Pion H264Payloader is not goroutine-safe)
+	audioWriteMu     sync.Mutex // serializes audioSampleTrack.WriteSample
+	closed           bool
+	pubPC            *webrtc.PeerConnection
+	pubSSRC          webrtc.SSRC
+	rtpTrack         *webrtc.TrackLocalStaticRTP
+	sampleTrack      *webrtc.TrackLocalStaticSample
+	audioRtpTrack    *webrtc.TrackLocalStaticRTP
+	audioSampleTrack *webrtc.TrackLocalStaticSample
+	pcmEnc           *PCMOpusEncoder
+	expectAudio      bool
+	trackReadyCh     chan struct{}
+	trackReadySet    bool
+	audioReadyCh     chan struct{}
+	audioReadySet    bool
+	subscribers      map[string]*subscriberSession // peerID -> session
+	lastPLI          time.Time
+	lastREMB         time.Time
+	cachedConfig     []byte // cached Annex-B SPS/PPS for native_ingest
+	cachedKeyframe   []byte // cached latest SPS+PPS+IDR for instant first frame on static screens
 
 	// Synchronized delay playback support (for AstroDX Duel & KOA 3rd multi-POV gameplay sync)
-	syncEnabled     bool
-	syncDelay       time.Duration
-	videoCodecCap   webrtc.RTPCodecCapability
-	audioCodecCap   webrtc.RTPCodecCapability
-	syncRtpTrack    *webrtc.TrackLocalStaticRTP
-	syncAudioTrack  *webrtc.TrackLocalStaticRTP
-	syncSampleTrack *webrtc.TrackLocalStaticSample
-	videoPacer      *delayedRTPPacer
-	audioPacer      *delayedRTPPacer
-	samplePacer     *delayedSamplePacer
+	syncEnabled          bool
+	syncDelay            time.Duration
+	videoCodecCap        webrtc.RTPCodecCapability
+	audioCodecCap        webrtc.RTPCodecCapability
+	syncRtpTrack         *webrtc.TrackLocalStaticRTP
+	syncAudioTrack       *webrtc.TrackLocalStaticRTP
+	syncAudioSampleTrack *webrtc.TrackLocalStaticSample
+	syncSampleTrack      *webrtc.TrackLocalStaticSample
+	videoPacer           *delayedRTPPacer
+	audioPacer           *delayedRTPPacer
+	samplePacer          *delayedSamplePacer
+	audioSamplePacer     *delayedSamplePacer
 }
 
 type subscriberSession struct {
@@ -230,10 +235,52 @@ func (s *Stream) localTrack() webrtc.TrackLocal {
 func (s *Stream) localAudioTrack() webrtc.TrackLocal {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.audioSampleTrack != nil {
+		return s.audioSampleTrack
+	}
 	if s.audioRtpTrack == nil {
 		return nil
 	}
 	return s.audioRtpTrack
+}
+
+// EnableNativeAudio pre-creates a 48kHz stereo Opus TrackLocalStaticSample on native_ingest streams
+// so subscribers receive `m=audio` in their very first Offer SDP without renegotiation.
+func (s *Stream) EnableNativeAudio() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("stream closed")
+	}
+	if s.audioSampleTrack == nil {
+		t, err := webrtc.NewTrackLocalStaticSample(
+			webrtc.RTPCodecCapability{
+				MimeType:    webrtc.MimeTypeOpus,
+				ClockRate:   OpusSampleRate,
+				Channels:    OpusChannels,
+				SDPFmtpLine: "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1",
+			},
+			"audio-"+s.ID,
+			"astracast-"+s.ID,
+		)
+		if err != nil {
+			s.mu.Unlock()
+			return fmt.Errorf("create audio sample track: %w", err)
+		}
+		s.audioSampleTrack = t
+		s.expectAudio = true
+		if s.syncEnabled {
+			s.ensureSyncTracksLocked()
+		}
+		s.markAudioReadyLocked()
+	}
+	onAudio := s.OnAudioReady
+	s.mu.Unlock()
+
+	if onAudio != nil {
+		onAudio(webrtc.MimeTypeOpus)
+	}
+	return nil
 }
 
 // EnableSyncBuffering activates the keyframe-safe compressed RTP/Sample delay buffer on this stream.
@@ -279,6 +326,22 @@ func (s *Stream) ensureSyncTracksLocked() {
 			s.videoPacer = newDelayedRTPPacer(s.ID, s.videoCodecCap.MimeType, true, s.videoCodecCap.ClockRate, t, s.RequestKeyframe, s.syncDelay)
 		}
 	}
+	if s.audioSampleTrack != nil && s.syncAudioSampleTrack == nil {
+		t, err := webrtc.NewTrackLocalStaticSample(
+			webrtc.RTPCodecCapability{
+				MimeType:    webrtc.MimeTypeOpus,
+				ClockRate:   OpusSampleRate,
+				Channels:    OpusChannels,
+				SDPFmtpLine: "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1",
+			},
+			"sync-audio-"+s.ID,
+			"astracast-sync-"+s.ID,
+		)
+		if err == nil {
+			s.syncAudioSampleTrack = t
+			s.audioSamplePacer = newDelayedSamplePacerWithKind(s.ID, t, false, nil, s.syncDelay)
+		}
+	}
 	if s.audioRtpTrack != nil && s.syncAudioTrack == nil && s.audioCodecCap.MimeType != "" {
 		t, err := webrtc.NewTrackLocalStaticRTP(
 			s.audioCodecCap,
@@ -318,8 +381,14 @@ func (s *Stream) localSyncAudioTrack() webrtc.TrackLocal {
 	defer s.mu.Unlock()
 	s.syncEnabled = true
 	s.ensureSyncTracksLocked()
+	if s.syncAudioSampleTrack != nil {
+		return s.syncAudioSampleTrack
+	}
 	if s.syncAudioTrack != nil {
 		return s.syncAudioTrack
+	}
+	if s.audioSampleTrack != nil {
+		return s.audioSampleTrack
 	}
 	if s.audioRtpTrack != nil {
 		return s.audioRtpTrack
@@ -355,6 +424,7 @@ func (s *Stream) SetSyncDelay(delayMs int) int {
 	vp := s.videoPacer
 	ap := s.audioPacer
 	sp := s.samplePacer
+	asp := s.audioSamplePacer
 	s.mu.Unlock()
 
 	if vp != nil {
@@ -365,6 +435,9 @@ func (s *Stream) SetSyncDelay(delayMs int) int {
 	}
 	if sp != nil {
 		sp.SetDelay(d)
+	}
+	if asp != nil {
+		asp.SetDelay(d)
 	}
 	return int(d / time.Millisecond)
 }
@@ -413,8 +486,13 @@ func (s *Stream) SetBitrateCallback(cb func(kbps uint32)) {
 	s.mu.Unlock()
 }
 
-// WriteNativeFrame pushes an Annex-B H.264 encoded frame from native hardware encoder directly to all subscribers.
+// WriteNativeFrame pushes an Annex-B H.264 video frame (or dispatches Opus/PCM16 audio frames)
+// from a native hardware ingest client directly to all subscribers.
 func (s *Stream) WriteNativeFrame(frame ingest.EncodedFrame) {
+	if frame.IsAudio() {
+		s.WriteNativeAudio(frame)
+		return
+	}
 	s.mu.Lock()
 	if s.closed || s.sampleTrack == nil {
 		s.mu.Unlock()
@@ -448,6 +526,99 @@ func (s *Stream) WriteNativeFrame(frame ingest.EncodedFrame) {
 	s.sampleWriteMu.Unlock()
 	if err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		log.Printf("[sfu] stream %s write sample error: %v", s.ID, err)
+	}
+}
+
+// WriteNativeAudio writes Opus or PCM16 LE 48kHz stereo audio frames from native ingest
+// to both direct and synchronized delay-buffered WebRTC Opus tracks.
+func (s *Stream) WriteNativeAudio(frame ingest.EncodedFrame) {
+	if len(frame.Data) == 0 {
+		return
+	}
+
+	s.mu.RLock()
+	hasTrack := s.audioSampleTrack != nil
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
+		return
+	}
+	if !hasTrack {
+		if err := s.EnableNativeAudio(); err != nil {
+			log.Printf("[sfu] stream %s lazy EnableNativeAudio failed: %v", s.ID, err)
+			return
+		}
+	}
+
+	var opusPackets [][]byte
+	dur := frame.Duration
+	if dur <= 0 {
+		dur = OpusFrameDuration
+	}
+
+	if frame.CodecID == ingest.CodecOpus {
+		opusPackets = [][]byte{frame.Data}
+	} else if frame.CodecID == ingest.CodecPCM16 {
+		s.mu.Lock()
+		enc := s.pcmEnc
+		if enc == nil && !s.closed {
+			var err error
+			enc, err = NewPCMOpusEncoder()
+			if err != nil {
+				s.mu.Unlock()
+				log.Printf("[sfu] stream %s create PCMOpusEncoder failed: %v", s.ID, err)
+				return
+			}
+			s.pcmEnc = enc
+		}
+		s.mu.Unlock()
+		if enc == nil {
+			return
+		}
+		pkts, err := enc.FeedPCM16LE(frame.Data)
+		if err != nil {
+			log.Printf("[sfu] stream %s PCM->Opus encode warning: %v", s.ID, err)
+		}
+		if len(pkts) == 0 {
+			return
+		}
+		opusPackets = pkts
+		dur = OpusFrameDuration
+	} else {
+		return
+	}
+
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return
+	}
+	track := s.audioSampleTrack
+	asp := s.audioSamplePacer
+	s.mu.RUnlock()
+
+	for _, pkt := range opusPackets {
+		if len(pkt) == 0 {
+			continue
+		}
+		if asp != nil {
+			asp.Push(pkt, ingest.EncodedFrame{
+				Duration:    dur,
+				IsAudioFlag: true,
+				CodecID:     ingest.CodecOpus,
+			})
+		}
+		if track != nil {
+			s.audioWriteMu.Lock()
+			err := track.WriteSample(media.Sample{
+				Data:     pkt,
+				Duration: dur,
+			})
+			s.audioWriteMu.Unlock()
+			if err != nil && !errors.Is(err, io.ErrClosedPipe) {
+				log.Printf("[sfu] stream %s write audio sample error: %v", s.ID, err)
+			}
+		}
 	}
 }
 
@@ -982,9 +1153,11 @@ func (s *Stream) Close() {
 	vp := s.videoPacer
 	ap := s.audioPacer
 	sp := s.samplePacer
+	asp := s.audioSamplePacer
 	s.videoPacer = nil
 	s.audioPacer = nil
 	s.samplePacer = nil
+	s.audioSamplePacer = nil
 	subs := make([]*subscriberSession, 0, len(s.subscribers))
 	for k, v := range s.subscribers {
 		subs = append(subs, v)
@@ -1000,6 +1173,9 @@ func (s *Stream) Close() {
 	}
 	if sp != nil {
 		sp.Close()
+	}
+	if asp != nil {
+		asp.Close()
 	}
 	if pubPC != nil {
 		_ = pubPC.Close()

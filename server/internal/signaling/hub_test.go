@@ -496,3 +496,155 @@ func TestAstroDxDuelRoomStateAndSyncDelay(t *testing.T) {
 		t.Fatalf("expected SFU stream delay reset to 0ms, got %d", st.SyncDelayMs())
 	}
 }
+
+func TestNativeAudioPreArmSyncDelayAndNoticeDedupe(t *testing.T) {
+	sfuEngine, err := sfu.NewEngine(sfu.Config{})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	ingestSrv, err := ingest.NewServerWithAddr("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ingest.NewServerWithAddr: %v", err)
+	}
+	defer ingestSrv.Close()
+
+	hub := NewHub(HubConfig{ServerMode: "host", Port: 7788}, sfuEngine, ingestSrv)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", hub.HandleWS)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	// Host creates duel room
+	hostWS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostWS.Close()
+	_ = waitForType(t, hostWS, "welcome")
+	sendEnvelope(t, hostWS, "room.create", "c1", protocol.RoomCreateRequest{
+		RoomName:    "音频与通知去重测试",
+		DisplayName: "P1",
+		Platform:    "android",
+		AstroDxDuel: true,
+	})
+	var snap protocol.RoomSnapshot
+	if err := json.Unmarshal(waitForType(t, hostWS, "room.state").Payload, &snap); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second player joins
+	p2WS, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p2WS.Close()
+	_ = waitForType(t, p2WS, "welcome")
+	sendEnvelope(t, p2WS, "room.join", "j2", protocol.RoomJoinRequest{
+		RoomCode:    snap.RoomCode,
+		DisplayName: "P2",
+		Platform:    "ios",
+	})
+	_ = waitForType(t, p2WS, "room.state")
+	_ = waitForType(t, hostWS, "room.state")
+
+	// P1 publishes native_ingest WITH audio -> SFU pre-arms Opus track so offer SDP immediately includes m=audio!
+	sendEnvelope(t, hostWS, "stream.publish.start", "p1", protocol.PublishStartRequest{
+		Title:          "P1 Android",
+		Mode:           "native_ingest",
+		Codec:          "H264",
+		HasAudio:       true,
+		AudioCodec:     "audio/opus",
+		MaxBitrateKbps: 6000,
+	})
+	var pubReady protocol.PublishReadyPayload
+	if err := json.Unmarshal(waitForType(t, hostWS, "stream.publish.ready").Payload, &pubReady); err != nil {
+		t.Fatal(err)
+	}
+	sid1 := pubReady.Stream.StreamID
+	if !pubReady.Stream.HasAudio {
+		t.Fatalf("expected HasAudio=true on pre-armed native_ingest stream")
+	}
+
+	// Subscriber requesting synced=true immediately gets BOTH video and Opus audio in Offer SDP
+	sendEnvelope(t, p2WS, "stream.subscribe", "s1", protocol.StreamSubscribeRequest{
+		StreamID: sid1,
+		Synced:   true,
+	})
+	var offer protocol.WebRTCSDPPayload
+	if err := json.Unmarshal(waitForType(t, p2WS, "webrtc.offer").Payload, &offer); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(offer.SDP, "m=video") || !strings.Contains(offer.SDP, "m=audio") || !strings.Contains(strings.ToLower(offer.SDP), "opus") {
+		t.Fatalf("expected both video and opus audio in synced offer SDP, got:\n%s", offer.SDP)
+	}
+
+	// Sync delay propagates cleanly to pre-armed video+audio pacers
+	sendEnvelope(t, hostWS, "stream.sync.set", "sy1", protocol.StreamSyncDelaysRequest{
+		DelaysMs: map[string]int{sid1: 420},
+	})
+	_ = waitForType(t, hostWS, "stream.sync.ack")
+	_ = waitForType(t, p2WS, "duel.state")
+	if st, ok := sfuEngine.GetStream(sid1); !ok || st.SyncDelayMs() != 420 {
+		t.Fatalf("expected delay 420ms, got ok=%v delay=%d", ok, st.SyncDelayMs())
+	}
+
+	// Multi-difficulty DuelSongInfo + per-player difficulty clone cleanly
+	sendEnvelope(t, hostWS, "duel.update", "u1", protocol.DuelUpdateRequest{
+		Song: &protocol.DuelSongInfo{
+			ChartID:    "DX_11461",
+			ChartType:  "DX",
+			Title:      "PRAVARGYAZOOQA",
+			Difficulty: "Master",
+			Level:      "14.4",
+			Levels:     map[string]string{"Basic": "6.0", "Advanced": "7.8", "Expert": "12.7", "Master": "14.4"},
+			Charters:   map[string]string{"Expert": "翠楼屋", "Master": "じゃこレモン"},
+		},
+		LivePlayers: map[string]protocol.DuelPlayerLive{
+			sid1: {StreamID: sid1, PlayerName: "P1", Rate: 100.5, Difficulty: "Expert", Level: "12.7", ChartType: "DX", ScreenState: "PLAYING"},
+		},
+	})
+	var dState protocol.DuelState
+	if err := json.Unmarshal(waitForType(t, p2WS, "duel.state").Payload, &dState); err != nil {
+		t.Fatal(err)
+	}
+	if dState.Song == nil || dState.Song.Levels["Expert"] != "12.7" || dState.LivePlayers[sid1].Difficulty != "Expert" {
+		t.Fatalf("unexpected multi-diff duel state: %+v", dState)
+	}
+
+	// Notice deduplication: ChatOnly does NOT send duel.notice OS event; ExcludeStreamIDs skips excluded peer
+	sendEnvelope(t, hostWS, "duel.notice", "n_chat", protocol.DuelNoticePayload{
+		Stage:    "RESULTS_READY",
+		Title:    "聊天总结",
+		Body:     "#1 P1 100.5000%",
+		ChatOnly: true,
+		AlsoChat: true,
+	})
+	chatMsg := waitForType(t, p2WS, "chat.message")
+	if !strings.Contains(string(chatMsg.Payload), "聊天总结") {
+		t.Fatalf("expected chat.message for ChatOnly notice, got %s", string(chatMsg.Payload))
+	}
+	chatAck := waitForType(t, hostWS, "duel.notice.ack")
+	if !strings.Contains(string(chatAck.Payload), `"wsTargets":0`) {
+		t.Fatalf("expected ChatOnly ack with wsTargets=0, got %s", string(chatAck.Payload))
+	}
+
+	// Targeted broadcast excluding P1's stream only reaches P2
+	sendEnvelope(t, hostWS, "duel.notice", "n_excl", protocol.DuelNoticePayload{
+		Stage:            "RESULTS_READY",
+		Title:            "去重通知",
+		Body:             "仅发给未排除成员",
+		ExcludeStreamIDs: []string{sid1},
+	})
+	ack := waitForType(t, hostWS, "duel.notice.ack")
+	var ackMap map[string]any
+	if err := json.Unmarshal(ack.Payload, &ackMap); err != nil {
+		t.Fatal(err)
+	}
+	if wsCnt, _ := ackMap["wsTargets"].(float64); wsCnt != 1 {
+		t.Fatalf("expected exactly 1 ws target (P2, excluding P1), got %+v", ackMap)
+	}
+	if nid, _ := ackMap["noticeId"].(string); nid == "" {
+		t.Fatalf("expected auto-populated noticeId in ack, got %+v", ackMap)
+	}
+}

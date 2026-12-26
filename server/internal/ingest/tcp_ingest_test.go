@@ -85,10 +85,11 @@ func TestTCPIngestRoundTripAndKeyframeSignal(t *testing.T) {
 		t.Fatalf("expected ctrl byte %q, got %q", CtrlReqKeyframe, ctrl[0])
 	}
 
-	// Verify reverse notification frame ('N' + uint16 LE len + JSON)
+	// Verify reverse notification frame ('N' + uint16 LE len + JSON with id)
+	wantID := "ntc_test_001"
 	wantTitle := "第 1 曲已结算"
 	wantBody := "排名 #1 · 达成率 100.5123%"
-	if err := sess.SendNotice(wantTitle, wantBody); err != nil {
+	if err := sess.SendNotice(wantID, wantTitle, wantBody); err != nil {
 		t.Fatalf("SendNotice failed: %v", err)
 	}
 	var nhdr [3]byte
@@ -107,13 +108,46 @@ func TestTCPIngestRoundTripAndKeyframeSignal(t *testing.T) {
 		t.Fatalf("failed to read notice payload: %v", err)
 	}
 	var gotNotice struct {
+		ID    string `json:"id"`
 		Title string `json:"title"`
 		Body  string `json:"body"`
 	}
 	if err := json.Unmarshal(nbuf, &gotNotice); err != nil {
 		t.Fatalf("failed to unmarshal notice JSON: %v", err)
 	}
-	if gotNotice.Title != wantTitle || gotNotice.Body != wantBody {
-		t.Fatalf("notice mismatch: got %+v, want title=%q body=%q", gotNotice, wantTitle, wantBody)
+	if gotNotice.ID != wantID || gotNotice.Title != wantTitle || gotNotice.Body != wantBody {
+		t.Fatalf("notice mismatch: got %+v, want id=%q title=%q body=%q", gotNotice, wantID, wantTitle, wantBody)
+	}
+
+	// Verify Opus & PCM16 audio frame framing
+	for _, tc := range []struct {
+		name  string
+		codec uint8
+		data  []byte
+		durUs uint32
+	}{
+		{"opus", CodecOpus, []byte{0xFC, 0x01, 0x02, 0x03}, 20000},
+		{"pcm16", CodecPCM16, make([]byte, 3840), 20000},
+	} {
+		var ahdr [FrameHeaderSize]byte
+		binary.LittleEndian.PutUint32(ahdr[0:4], FrameMagic)
+		ahdr[4] = FlagAudio
+		ahdr[5] = tc.codec
+		binary.LittleEndian.PutUint32(ahdr[8:12], uint32(len(tc.data)))
+		binary.LittleEndian.PutUint32(ahdr[12:16], tc.durUs)
+		if _, err := conn.Write(ahdr[:]); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(tc.data); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case f := <-gotFrame:
+			if !f.IsAudio() || f.CodecID != tc.codec || len(f.Data) != len(tc.data) {
+				t.Fatalf("%s frame mismatch: isAudio=%v codec=%d len=%d", tc.name, f.IsAudio(), f.CodecID, len(f.Data))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for %s audio frame", tc.name)
+		}
 	}
 }

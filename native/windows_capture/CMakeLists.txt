@@ -14,6 +14,7 @@ set(CAPTURE_SOURCES
     src/dxgi_capturer.cpp
     src/hw_encoder_mft.cpp
     src/tcp_sender.cpp
+    src/wasapi_loopback.cpp
     src/astracast_api.cpp
 )
 

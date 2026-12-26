@@ -22,6 +22,7 @@ class _AstraSettingsSheetState extends State<AstraSettingsSheet> {
   late QualityPreset _preset;
   late bool _ecoShader;
   late bool _preferNativeWin;
+  late bool _captureAudio;
 
   @override
   void initState() {
@@ -31,6 +32,8 @@ class _AstraSettingsSheetState extends State<AstraSettingsSheet> {
     _preset = widget.controller.selectedPreset;
     _ecoShader = widget.controller.ecoShaderMode;
     _preferNativeWin = widget.controller.preferNativeWinCapture;
+    _captureAudio = widget.controller.captureAudio;
+    widget.controller.refreshNotificationPermission();
   }
 
   @override
@@ -47,6 +50,7 @@ class _AstraSettingsSheetState extends State<AstraSettingsSheet> {
       newRelayAddress: _relayCtrl.text,
       newEcoShaderMode: _ecoShader,
       newPreferNativeWin: _preferNativeWin,
+      newCaptureAudio: _captureAudio,
     );
     if (mounted) Navigator.of(context).pop();
   }
@@ -170,6 +174,62 @@ class _AstraSettingsSheetState extends State<AstraSettingsSheet> {
                 onChanged: (v) => setState(() => _preferNativeWin = v),
               ),
             ],
+
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              activeThumbColor: AstraColors.emeraldSignal,
+              title: const Text(
+                '屏幕共享默认同步游戏/系统音频',
+                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+              ),
+              subtitle: const Text(
+                '关闭后仅推流视频画面；观众端可随时独立开启或静音',
+                style: TextStyle(fontSize: 12, color: AstraColors.stardustSecondary),
+              ),
+              value: _captureAudio,
+              onChanged: (v) => setState(() => _captureAudio = v),
+            ),
+
+            const Divider(height: 20),
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(
+                widget.controller.notificationPermissionStatus == 'granted'
+                    ? Icons.notifications_active_rounded
+                    : Icons.notifications_off_rounded,
+                color: widget.controller.notificationPermissionStatus == 'granted'
+                    ? AstraColors.emeraldSignal
+                    : AstraColors.supernovaGold,
+              ),
+              title: const Text(
+                '系统级赛场消息推送通知',
+                style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+              ),
+              subtitle: Text(
+                widget.controller.notificationPermissionStatus == 'granted'
+                    ? '已开启系统通知（切至游戏后台也可看到结算排名与下一局提醒）'
+                    : (widget.controller.notificationPermissionStatus == 'channel_muted'
+                        ? '渠道横幅提醒被关闭，请前往系统设置开启「悬浮/横幅通知」'
+                        : '尚未授权系统消息通知，玩家切入游戏后将收不到阶段提醒'),
+                style: const TextStyle(fontSize: 12, color: AstraColors.stardustSecondary),
+              ),
+              trailing: TextButton(
+                onPressed: () async {
+                  if (widget.controller.notificationPermissionStatus == 'denied' ||
+                      widget.controller.notificationPermissionStatus == 'channel_muted') {
+                    await widget.controller.openSystemNotificationSettings();
+                  } else {
+                    await widget.controller.requestSystemNotificationPermission();
+                  }
+                  if (mounted) setState(() {});
+                },
+                child: Text(
+                  widget.controller.notificationPermissionStatus == 'granted'
+                      ? '系统设置'
+                      : '立即开启',
+                ),
+              ),
+            ),
 
             const SizedBox(height: 18),
             Row(

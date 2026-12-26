@@ -31,6 +31,7 @@ class DuelSpectatorSlot {
   final RTCVideoRenderer renderer;
   RTCPeerConnection? pc;
   MediaStream? fallbackStream;
+  MediaStreamTrack? audioTrack;
   final List<RTCIceCandidate> pendingIce = [];
   bool remoteDescSet = false;
   bool connected = false;
@@ -98,6 +99,8 @@ class AstraCastController extends ChangeNotifier {
   // Viewing state
   StreamInfo? watchingStream;
   RTCPeerConnection? _subPC;
+  MediaStreamTrack? _viewerAudioTrack;
+  bool viewerAudioEnabled = true;
   bool isViewerConnected = false;
   StreamTelemetry viewerTelemetry = const StreamTelemetry();
   int _prevSubBytes = 0;
@@ -105,6 +108,10 @@ class AstraCastController extends ChangeNotifier {
 
   // AstroDX Duel Multi-Stream Spectator State
   bool isDuelSpectating = false;
+  bool duelSpectatorMuted = false;
+  bool isAndroidNativePublishing = false;
+  String notificationPermissionStatus = 'unknown'; // unknown | not_determined | granted | channel_muted | denied
+  bool windowsNotifConsentGranted = false;
   DuelState duelState = const DuelState();
   DuelStageNotice? latestDuelNotice;
   Timer? _duelNoticeTimer;
@@ -112,6 +119,9 @@ class AstraCastController extends ChangeNotifier {
   final Set<String> _duelSubscribingIds = {};
   Process? _headlessDuelProc;
   String _activeRoomPassword = '';
+
+  bool get watchingStreamHasAudio =>
+      _viewerAudioTrack != null || (watchingStream?.hasAudio ?? false);
 
   bool _initialized = false;
   bool _renderersReady = false;
@@ -151,20 +161,30 @@ class AstraCastController extends ChangeNotifier {
     return u.startsWith('/') ? '$base$u' : '$base/$u';
   }
 
-  /// Builds the host/server-rendered 1080p60 AstroDX Duel stage URL (for AI recognition or OBS).
-  String duelWebStageUrl({bool obs = false, bool useShareableHost = false}) {
+  /// Builds the host/server-rendered 1080p60 AstroDX Duel stage URL (for AI recognition, OBS stage, or standalone OBS audio source).
+  String duelWebStageUrl({
+    bool obs = false,
+    bool audioOnly = false,
+    bool muteStage = false,
+    bool useShareableHost = false,
+  }) {
     final code = currentRoom?.roomCode ?? '';
     if (code.isEmpty) return '';
-    final rawHost = useShareableHost ? shareableServerHost : (isConnectedToLocalHost ? '127.0.0.1:$hostPort' : connectedServerAddress);
+    final rawHost = useShareableHost
+        ? shareableServerHost
+        : (isConnectedToLocalHost ? '127.0.0.1:$hostPort' : connectedServerAddress);
     if (rawHost.isEmpty) return '';
     final base = (rawHost.startsWith('http://') || rawHost.startsWith('https://'))
         ? rawHost
         : 'http://$rawHost';
     final params = <String, String>{
       'room': code,
-      'mode': obs ? 'obs' : 'director',
-      'role': obs ? 'auto' : 'host',
+      'mode': audioOnly ? 'audio' : (obs ? 'obs' : 'director'),
+      'role': audioOnly ? 'viewer' : (obs ? 'auto' : 'host'),
     };
+    if (muteStage && !audioOnly) {
+      params['mute'] = '1';
+    }
     if (_activeRoomPassword.isNotEmpty) {
       params['pass'] = _activeRoomPassword;
     }
@@ -231,6 +251,22 @@ class AstraCastController extends ChangeNotifier {
       _winCapture.tryLoad();
       refreshWindowsSources();
     }
+    if (Platform.isAndroid) {
+      MobileCaptureChannel.setNativeBroadcastStoppedHandler((_) {
+        if (isAndroidNativePublishing) {
+          isAndroidNativePublishing = false;
+          isPublishing = false;
+          final sid = activePublishStreamId;
+          activePublishStreamId = null;
+          publishTelemetry = const StreamTelemetry();
+          if (sid != null && _signaling.isConnected) {
+            _signaling.send('stream.publish.stop', {'streamId': sid});
+          }
+          notifyListeners();
+        }
+      });
+    }
+    unawaited(refreshNotificationPermission());
 
     _sigSub = _signaling.messages.listen(_onSignalingMessage);
     _connSub = _signaling.connectionChanges.listen((connected) {
@@ -261,6 +297,9 @@ class AstraCastController extends ChangeNotifier {
       savedRelayAddress = prefs.getString('astra_relay_addr') ?? '';
       ecoShaderMode = prefs.getBool('astra_eco_shader') ?? true;
       preferNativeWinCapture = prefs.getBool('astra_prefer_native_win') ?? true;
+      captureAudio = prefs.getBool('astra_capture_audio') ?? true;
+      viewerAudioEnabled = prefs.getBool('astra_viewer_audio') ?? true;
+      windowsNotifConsentGranted = prefs.getBool('astra_win_notif_consent') ?? false;
     } catch (_) {}
   }
 
@@ -270,6 +309,7 @@ class AstraCastController extends ChangeNotifier {
     String? newRelayAddress,
     bool? newEcoShaderMode,
     bool? newPreferNativeWin,
+    bool? newCaptureAudio,
   }) async {
     if (newDisplayName != null && newDisplayName.trim().isNotEmpty) {
       displayName = newDisplayName.trim();
@@ -290,6 +330,9 @@ class AstraCastController extends ChangeNotifier {
     if (newPreferNativeWin != null) {
       preferNativeWinCapture = newPreferNativeWin;
     }
+    if (newCaptureAudio != null) {
+      captureAudio = newCaptureAudio;
+    }
     notifyListeners();
 
     try {
@@ -299,7 +342,90 @@ class AstraCastController extends ChangeNotifier {
       await prefs.setString('astra_relay_addr', savedRelayAddress);
       await prefs.setBool('astra_eco_shader', ecoShaderMode);
       await prefs.setBool('astra_prefer_native_win', preferNativeWinCapture);
+      await prefs.setBool('astra_capture_audio', captureAudio);
     } catch (_) {}
+  }
+
+  Future<void> refreshNotificationPermission() async {
+    if (Platform.isWindows) {
+      notificationPermissionStatus = windowsNotifConsentGranted ? 'granted' : 'not_determined';
+      notifyListeners();
+      return;
+    }
+    notificationPermissionStatus = await MobileCaptureChannel.checkNotificationPermission();
+    notifyListeners();
+  }
+
+  Future<bool> requestSystemNotificationPermission() async {
+    if (Platform.isWindows) {
+      await MobileCaptureChannel.requestNotificationPermission();
+      windowsNotifConsentGranted = true;
+      notificationPermissionStatus = 'granted';
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool('astra_win_notif_consent', true);
+      } catch (_) {}
+      notifyListeners();
+      return true;
+    }
+    final ok = await MobileCaptureChannel.requestNotificationPermission();
+    notificationPermissionStatus = await MobileCaptureChannel.checkNotificationPermission();
+    notifyListeners();
+    return ok || notificationPermissionStatus == 'granted';
+  }
+
+  Future<void> openSystemNotificationSettings() async {
+    await MobileCaptureChannel.openNotificationSettings();
+  }
+
+  void toggleViewerAudio() {
+    viewerAudioEnabled = !viewerAudioEnabled;
+    _applyViewerAudioState();
+    SharedPreferences.getInstance()
+        .then((p) => p.setBool('astra_viewer_audio', viewerAudioEnabled))
+        .catchError((_) => false);
+    notifyListeners();
+  }
+
+  void _applyViewerAudioState() {
+    final track = _viewerAudioTrack;
+    if (track == null) return;
+    try {
+      track.enabled = viewerAudioEnabled;
+      unawaited(Helper.setVolume(viewerAudioEnabled ? 1.0 : 0.0, track));
+    } catch (_) {}
+  }
+
+  void toggleDuelSpectatorMute() {
+    duelSpectatorMuted = !duelSpectatorMuted;
+    _applyDuelSpectatorAudioRouting();
+    notifyListeners();
+  }
+
+  String? activeDuelAudioFocusId() {
+    final preferred = duelState.audioFocusId;
+    if (preferred.isNotEmpty && duelSpectators[preferred]?.audioTrack != null) {
+      return preferred;
+    }
+    for (final entry in duelSpectators.entries) {
+      if (entry.value.audioTrack != null) {
+        return entry.key;
+      }
+    }
+    return null;
+  }
+
+  void _applyDuelSpectatorAudioRouting() {
+    final focusId = activeDuelAudioFocusId();
+    for (final entry in duelSpectators.entries) {
+      final track = entry.value.audioTrack;
+      if (track == null) continue;
+      final audible = !duelSpectatorMuted && entry.key == focusId;
+      try {
+        track.enabled = audible;
+        unawaited(Helper.setVolume(audible ? 1.0 : 0.0, track));
+      } catch (_) {}
+    }
   }
 
   void refreshWindowsSources() {
@@ -429,7 +555,7 @@ class AstraCastController extends ChangeNotifier {
       duelState = currentRoom!.duelState ?? const DuelState();
     }
     if (currentRoom?.astrodxDuel == true) {
-      unawaited(MobileCaptureChannel.requestNotificationPermission());
+      unawaited(refreshNotificationPermission());
     }
     connectionState = AstraConnectionState.inRoom;
     statusNotice = null;
@@ -466,7 +592,7 @@ class AstraCastController extends ChangeNotifier {
         unreadChatCount = 0;
       }
       if (currentRoom?.astrodxDuel == true) {
-        unawaited(MobileCaptureChannel.requestNotificationPermission());
+        unawaited(refreshNotificationPermission());
       }
       connectionState = AstraConnectionState.inRoom;
       statusNotice = null;
@@ -528,15 +654,14 @@ class AstraCastController extends ChangeNotifier {
     CaptureSourceInfo? windowsSource,
     DesktopCapturerSource? desktopSource,
     bool? forceUseNativeWindows,
+    bool? withAudio,
   }) async {
     if (currentRoom == null) return;
     await stopScreenShare();
 
     final p = preset ?? selectedPreset;
-    await updatePreferences(newPreset: p);
-    if (isAstroDxDuelRoom) {
-      unawaited(MobileCaptureChannel.requestNotificationPermission());
-    }
+    final enableAudio = withAudio ?? captureAudio;
+    await updatePreferences(newPreset: p, newCaptureAudio: enableAudio);
 
     lastError = null;
     final useNativeWin = Platform.isWindows &&
@@ -545,14 +670,125 @@ class AstraCastController extends ChangeNotifier {
 
     if (useNativeWin) {
       if (isConnectedToLocalHost) {
-        await _startWindowsNativeHardwareShare(p, windowsSource);
+        await _startWindowsNativeHardwareShare(p, windowsSource, enableAudio);
       } else {
-        await _startWindowsRemoteHardwareShare(p, windowsSource);
+        await _startWindowsRemoteHardwareShare(p, windowsSource, enableAudio);
       }
     } else if (Platform.isIOS && await MobileCaptureChannel.isIosBroadcastExtensionReady()) {
-      await _startIosSystemBroadcastShare(p);
+      await _startIosSystemBroadcastShare(p, enableAudio);
+    } else if (Platform.isAndroid) {
+      final startedNative = await _startAndroidNativeBroadcastShare(p, enableAudio);
+      if (!startedNative) {
+        await _startWebRtcScreenShare(p, desktopSource, enableAudio);
+      }
     } else {
-      await _startWebRtcScreenShare(p, desktopSource);
+      await _startWebRtcScreenShare(p, desktopSource, enableAudio);
+    }
+  }
+
+  /// Android API 29+ single-token native MediaProjection + H.264 + AudioPlaybackCapture Opus direct ingest.
+  /// Returns true when launched or cancelled cleanly by user; returns false to trigger WebRTC fallback cleanly.
+  Future<bool> _startAndroidNativeBroadcastShare(QualityPreset preset, bool enableAudio) async {
+    String? armedStreamId;
+    try {
+      bool audioGranted = false;
+      if (enableAudio) {
+        audioGranted = await MobileCaptureChannel.requestAudioCapturePermission();
+      }
+      final wantAudio = enableAudio && audioGranted;
+
+      statusNotice = '正在准备 Android 硬件音画直推管道...';
+      notifyListeners();
+
+      final resp = await _signaling.request('stream.publish.start', {
+        'title': '$displayName 的 Android 屏幕',
+        'sourceType': 'screen',
+        'width': preset.width,
+        'height': preset.height,
+        'fps': preset.fps,
+        'maxBitrateKbps': preset.bitrateKbps,
+        'codec': 'H264',
+        'encoderName': wantAudio
+            ? 'Android MediaCodec H.264 + AudioPlaybackCapture Opus'
+            : 'Android MediaCodec H.264',
+        'mode': 'native_ingest',
+        'hasAudio': wantAudio,
+        'audioCodec': wantAudio ? 'audio/opus' : '',
+        'waitForIngest': true,
+        'detachOnDisconnect': true,
+      });
+
+      final payload = resp.payload as Map<String, dynamic>;
+      final streamMap = payload['stream'] as Map<String, dynamic>;
+      final streamId = streamMap['streamId'] as String;
+      armedStreamId = streamId;
+      final ingestPort = (payload['ingestPort'] as num?)?.toInt() ?? 0;
+      final ingestToken = payload['ingestToken'] as String? ?? '';
+
+      if (ingestPort <= 0 || ingestToken.isEmpty) {
+        _signaling.send('stream.publish.stop', {'streamId': streamId});
+        return false;
+      }
+
+      String serverHost = _extractServerHost(connectedServerAddress);
+      if ((serverHost.isEmpty || serverHost == '127.0.0.1' || serverHost == 'localhost') &&
+          hostLocalIps.isNotEmpty) {
+        serverHost = hostLocalIps.first;
+      }
+      if (serverHost.isEmpty) {
+        _signaling.send('stream.publish.stop', {'streamId': streamId});
+        return false;
+      }
+
+      final res = await MobileCaptureChannel.startNativeAndroidBroadcast(
+        host: serverHost,
+        port: ingestPort,
+        token: ingestToken,
+        width: preset.width,
+        height: preset.height,
+        fps: preset.fps,
+        bitrateKbps: preset.bitrateKbps,
+        captureAudio: wantAudio,
+        title: 'AstraCast 星穹映界正在共享屏幕',
+        description: wantAudio
+            ? '${preset.title} · 同步游戏音频'
+            : '${preset.title} · 仅画面',
+      );
+
+      final ok = res['ok'] == true;
+      final reason = res['reason']?.toString() ?? '';
+      if (!ok) {
+        _signaling.send('stream.publish.stop', {'streamId': streamId});
+        if (reason == 'cancelled') {
+          statusNotice = null;
+          lastError = '已取消屏幕共享授权';
+          notifyListeners();
+          return true; // Do not re-prompt WebRTC fallback when user tapped Cancel
+        }
+        return false;
+      }
+
+      activePublishStreamId = streamId;
+      isPublishing = true;
+      isAndroidNativePublishing = true;
+      statusNotice = null;
+      publishTelemetry = StreamTelemetry(
+        width: preset.width,
+        height: preset.height,
+        fps: preset.fps.toDouble(),
+        bitrateKbps: preset.bitrateKbps.toDouble(),
+        rttMs: _signaling.rttMs,
+        codec: 'H264',
+        encoderName: (res['hasAudio'] == true) ? 'MediaCodec + 游戏音频' : 'MediaCodec H.264',
+        isHardware: true,
+      );
+      notifyListeners();
+      return true;
+    } catch (_) {
+      if (armedStreamId != null && _signaling.isConnected) {
+        _signaling.send('stream.publish.stop', {'streamId': armedStreamId});
+      }
+      return false;
     }
   }
 
@@ -572,7 +808,7 @@ class AstraCastController extends ChangeNotifier {
   /// 2. Hosts a temporary loopback config endpoint (`127.0.0.1:47891/config`) while AstraCast is in foreground.
   /// 3. Triggers Apple's `RPSystemBroadcastPickerView` so the extension fetches config in 1ms and streams
   ///    VideoToolbox hardware H.264 directly to the host even after switching to other apps or 3D games!
-  Future<void> _startIosSystemBroadcastShare(QualityPreset preset) async {
+  Future<void> _startIosSystemBroadcastShare(QualityPreset preset, bool enableAudio) async {
     statusNotice = '正在准备 iOS 全系统 VideoToolbox 硬件推流管道...';
     notifyListeners();
 
@@ -590,8 +826,12 @@ class AstraCastController extends ChangeNotifier {
         'fps': preset.fps,
         'maxBitrateKbps': preset.bitrateKbps,
         'codec': 'H264',
-        'encoderName': 'iOS ReplayKit + VideoToolbox H.264',
+        'encoderName': enableAudio
+            ? 'iOS ReplayKit + VideoToolbox + AudioToolbox Opus'
+            : 'iOS ReplayKit + VideoToolbox H.264',
         'mode': 'native_ingest',
+        'hasAudio': enableAudio,
+        'audioCodec': enableAudio ? 'audio/opus' : '',
         'waitForIngest': true,
         'detachOnDisconnect': true,
       });
@@ -625,6 +865,7 @@ class AstraCastController extends ChangeNotifier {
         height: preset.height,
         fps: preset.fps,
         bitrateKbps: preset.bitrateKbps,
+        captureAudio: enableAudio,
         onFetched: () {
           if (isIosExtensionPublishing && !isPublishing) {
             statusNotice = '录屏扩展已就绪，正在连接主机 ($serverHost:$ingestPort)...';
@@ -659,10 +900,11 @@ class AstraCastController extends ChangeNotifier {
     }
   }
 
-  /// Streams Windows C++20 DXGI+NVENC directly to ANY remote cloud relay SFU via `edge-push`.
+  /// Streams Windows C++20 DXGI+NVENC (+ optional WASAPI Loopback audio) directly to ANY remote cloud relay SFU via `edge-push`.
   Future<void> _startWindowsRemoteHardwareShare(
     QualityPreset preset,
     CaptureSourceInfo? chosenSource,
+    bool enableAudio,
   ) async {
     refreshWindowsSources();
     final source = chosenSource ??
@@ -700,6 +942,8 @@ class AstraCastController extends ChangeNotifier {
         'codec': 'H264',
         'encoderName': 'Windows Hardware MFT (NVENC/QSV/AMF)',
         'mode': 'webrtc',
+        'hasAudio': enableAudio,
+        'audioCodec': enableAudio ? 'audio/opus' : '',
       });
 
       final payload = resp.payload as Map<String, dynamic>;
@@ -722,6 +966,7 @@ class AstraCastController extends ChangeNotifier {
       final ready = await _edgeBridge.start(
         coreBinaryPath: coreBin,
         iceServers: _iceServers,
+        hasAudio: enableAudio,
       );
 
       final parts = ready.ingestAddr.split(':');
@@ -734,6 +979,7 @@ class AstraCastController extends ChangeNotifier {
         ingestHost: parts[0],
         ingestPort: int.tryParse(parts[1]) ?? 0,
         ingestToken: ready.ingestToken,
+        captureAudio: enableAudio,
       );
       if (!started) {
         final st = _winCapture.getStats();
@@ -762,6 +1008,7 @@ class AstraCastController extends ChangeNotifier {
   Future<void> _startWindowsNativeHardwareShare(
     QualityPreset preset,
     CaptureSourceInfo? chosenSource,
+    bool enableAudio,
   ) async {
     refreshWindowsSources();
     final source = chosenSource ??
@@ -792,6 +1039,8 @@ class AstraCastController extends ChangeNotifier {
         'codec': 'H264',
         'encoderName': 'Windows Hardware MFT (NVENC/QSV/AMF)',
         'mode': 'native_ingest',
+        'hasAudio': enableAudio,
+        'audioCodec': enableAudio ? 'audio/opus' : '',
       });
 
       final payload = resp.payload as Map<String, dynamic>;
@@ -813,6 +1062,7 @@ class AstraCastController extends ChangeNotifier {
         ingestHost: ingestHost,
         ingestPort: ingestPort,
         ingestToken: ingestToken,
+        captureAudio: enableAudio,
       );
       if (!started) {
         final st = _winCapture.getStats();
@@ -835,6 +1085,7 @@ class AstraCastController extends ChangeNotifier {
   Future<void> _startWebRtcScreenShare(
     QualityPreset preset,
     DesktopCapturerSource? chosenDesktopSource,
+    bool enableAudio,
   ) async {
     statusNotice = '正在请求屏幕共享权限并初始化捕获源...';
     notifyListeners();
@@ -863,7 +1114,7 @@ class AstraCastController extends ChangeNotifier {
         }
         // 3. Call getDisplayMedia using the cached MediaProjection grant (with optional audio capture)
         constraints = <String, dynamic>{
-          'audio': captureAudio,
+          'audio': enableAudio,
           'video': {
             'mandatory': {
               'minWidth': preset.width,
@@ -889,7 +1140,7 @@ class AstraCastController extends ChangeNotifier {
         streamTitle = target.name.trim().isNotEmpty ? target.name.trim() : streamTitle;
         sourceType = target.type == SourceType.Window ? 'window' : 'screen';
         constraints = <String, dynamic>{
-          'audio': captureAudio,
+          'audio': enableAudio,
           'video': {
             'deviceId': {'exact': target.id},
             'mandatory': {
@@ -1052,10 +1303,14 @@ class AstraCastController extends ChangeNotifier {
     if (isNativeHardwarePublishing) {
       _winCapture.stopStream();
     }
+    if (isAndroidNativePublishing) {
+      await MobileCaptureChannel.stopNativeAndroidBroadcast();
+    }
     await _edgeBridge.stop();
     await _iosConfigServer.stop();
     isNativeHardwarePublishing = false;
     isIosExtensionPublishing = false;
+    isAndroidNativePublishing = false;
 
     if (_pubPC != null) {
       try {
@@ -1129,6 +1384,7 @@ class AstraCastController extends ChangeNotifier {
       } catch (_) {}
       _subPC = null;
     }
+    _viewerAudioTrack = null;
     if (_renderersReady) {
       remoteRenderer.srcObject = null;
     }
@@ -1310,10 +1566,12 @@ class AstraCastController extends ChangeNotifier {
       } catch (_) {}
       slot.fallbackStream = null;
     }
+    slot.audioTrack = null;
     try {
       slot.renderer.srcObject = null;
       await slot.renderer.dispose();
     } catch (_) {}
+    _applyDuelSpectatorAudioRouting();
   }
 
   void triggerDuelAutoSync() {
@@ -1328,6 +1586,22 @@ class AstraCastController extends ChangeNotifier {
 
   void focusDuelAudio(String streamId) {
     if (!_signaling.isConnected) return;
+    duelState = DuelState(
+      phase: duelState.phase,
+      song: duelState.song,
+      livePlayers: duelState.livePlayers,
+      results: duelState.results,
+      resultsUntilMs: duelState.resultsUntilMs,
+      syncEnabled: duelState.syncEnabled,
+      streamDelaysMs: duelState.streamDelaysMs,
+      audioFocusId: streamId,
+      audioMode: 'SINGLE_FOCUS',
+      hostRendererOn: duelState.hostRendererOn,
+      hostRendererPeerId: duelState.hostRendererPeerId,
+      roundNumber: duelState.roundNumber,
+    );
+    _applyDuelSpectatorAudioRouting();
+    notifyListeners();
     _signaling.send('duel.update', {
       'audioFocusId': streamId,
       'audioMode': 'SINGLE_FOCUS',
@@ -1405,6 +1679,9 @@ class AstraCastController extends ChangeNotifier {
       case 'duel.state':
         if (msg.payload is Map<String, dynamic>) {
           duelState = DuelState.fromJson(msg.payload as Map<String, dynamic>);
+          if (isDuelSpectating) {
+            _applyDuelSpectatorAudioRouting();
+          }
           notifyListeners();
         }
         break;
@@ -1420,8 +1697,10 @@ class AstraCastController extends ChangeNotifier {
               notifyListeners();
             }
           });
-          if (Platform.isAndroid || Platform.isIOS) {
+          // Deliver via OS-level notification banner / Toast on ALL 3 platforms (Android / iOS / Windows)
+          if (Platform.isAndroid || Platform.isIOS || (Platform.isWindows && windowsNotifConsentGranted)) {
             unawaited(MobileCaptureChannel.showDuelNotice(
+              id: notice.noticeId,
               title: notice.title,
               body: notice.body,
             ));
@@ -1555,7 +1834,11 @@ class AstraCastController extends ChangeNotifier {
     };
 
     pc.onTrack = (event) {
-      if (event.track.kind == 'video' && _renderersReady) {
+      if (event.track.kind == 'audio') {
+        _viewerAudioTrack = event.track;
+        _applyViewerAudioState();
+        notifyListeners();
+      } else if (event.track.kind == 'video' && _renderersReady) {
         if (event.streams.isNotEmpty) {
           remoteRenderer.srcObject = event.streams.first;
         }
@@ -1649,6 +1932,12 @@ class AstraCastController extends ChangeNotifier {
     };
 
     pc.onTrack = (event) async {
+      if (event.track.kind == 'audio') {
+        slot.audioTrack = event.track;
+        _applyDuelSpectatorAudioRouting();
+        notifyListeners();
+        return;
+      }
       if (event.track.kind != 'video') return;
       if (event.streams.isNotEmpty) {
         slot.renderer.srcObject = event.streams.first;

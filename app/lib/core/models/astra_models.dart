@@ -144,6 +144,8 @@ class StreamInfo {
     required this.codec,
     required this.encoderName,
     required this.mode,
+    this.hasAudio = false,
+    this.audioCodec = '',
     this.syncDelayMs = 0,
     required this.viewerCount,
   });
@@ -161,6 +163,8 @@ class StreamInfo {
   final String codec;
   final String encoderName;
   final String mode;
+  final bool hasAudio;
+  final String audioCodec;
   final int syncDelayMs;
   final int viewerCount;
 
@@ -179,6 +183,8 @@ class StreamInfo {
       codec: json['codec'] as String? ?? 'H264',
       encoderName: json['encoderName'] as String? ?? '',
       mode: json['mode'] as String? ?? 'webrtc',
+      hasAudio: json['hasAudio'] as bool? ?? false,
+      audioCodec: json['audioCodec'] as String? ?? '',
       syncDelayMs: (json['syncDelayMs'] as num?)?.toInt() ?? 0,
       viewerCount: (json['viewerCount'] as num?)?.toInt() ?? 0,
     );
@@ -193,6 +199,8 @@ class DuelSongInfo {
     this.artist = '',
     this.difficulty = '',
     this.level = '',
+    this.levels = const {},
+    this.charters = const {},
     this.charter = '',
     this.bpm = '',
     this.coverUrl = '',
@@ -205,12 +213,20 @@ class DuelSongInfo {
   final String artist;
   final String difficulty;
   final String level;
+  final Map<String, String> levels;
+  final Map<String, String> charters;
   final String charter;
   final String bpm;
   final String coverUrl;
   final String detectedBy;
 
   factory DuelSongInfo.fromJson(Map<String, dynamic> json) {
+    final rawLevels = json['levels'] as Map? ?? const {};
+    final levelMap = <String, String>{};
+    rawLevels.forEach((k, v) => levelMap[k.toString()] = v.toString());
+    final rawCharters = json['charters'] as Map? ?? const {};
+    final charterMap = <String, String>{};
+    rawCharters.forEach((k, v) => charterMap[k.toString()] = v.toString());
     return DuelSongInfo(
       chartId: json['chartId'] as String? ?? '',
       chartType: json['chartType'] as String? ?? '',
@@ -218,6 +234,8 @@ class DuelSongInfo {
       artist: json['artist'] as String? ?? '',
       difficulty: json['difficulty'] as String? ?? '',
       level: json['level'] as String? ?? '',
+      levels: levelMap,
+      charters: charterMap,
       charter: json['charter'] as String? ?? '',
       bpm: json['bpm'] as String? ?? '',
       coverUrl: json['coverUrl'] as String? ?? '',
@@ -233,6 +251,9 @@ class DuelPlayerLive {
     required this.rate,
     required this.deltaFrom101,
     this.delayMs = 0,
+    this.difficulty = '',
+    this.level = '',
+    this.chartType = '',
     this.screenState = '',
     this.streamStatus = '',
   });
@@ -242,6 +263,9 @@ class DuelPlayerLive {
   final double rate;
   final double deltaFrom101;
   final int delayMs;
+  final String difficulty;
+  final String level;
+  final String chartType;
   final String screenState;
   final String streamStatus;
 
@@ -252,6 +276,9 @@ class DuelPlayerLive {
       rate: (json['rate'] as num?)?.toDouble() ?? 101.0,
       deltaFrom101: (json['deltaFrom101'] as num?)?.toDouble() ?? 0.0,
       delayMs: (json['delayMs'] as num?)?.toInt() ?? 0,
+      difficulty: json['difficulty'] as String? ?? '',
+      level: json['level'] as String? ?? '',
+      chartType: json['chartType'] as String? ?? '',
       screenState: json['screenState'] as String? ?? '',
       streamStatus: json['streamStatus'] as String? ?? '',
     );
@@ -260,6 +287,7 @@ class DuelPlayerLive {
 
 class DuelStageNotice {
   const DuelStageNotice({
+    this.noticeId = '',
     required this.stage,
     required this.title,
     required this.body,
@@ -269,6 +297,7 @@ class DuelStageNotice {
     this.timestampMs = 0,
   });
 
+  final String noticeId;
   final String stage; // READY_TO_START | PLAYER_SETTLED | RESULTS_READY | NEXT_ROUND_READY | STREAM_STALLED
   final String title;
   final String body;
@@ -279,6 +308,7 @@ class DuelStageNotice {
 
   factory DuelStageNotice.fromJson(Map<String, dynamic> json) {
     return DuelStageNotice(
+      noticeId: json['noticeId'] as String? ?? '',
       stage: (json['stage'] as String? ?? '').toUpperCase(),
       title: json['title'] as String? ?? '',
       body: json['body'] as String? ?? '',
@@ -294,6 +324,8 @@ class DuelPlayerResult {
   const DuelPlayerResult({
     required this.streamId,
     required this.playerName,
+    this.difficulty = '',
+    this.level = '',
     required this.achievement,
     required this.rank,
     this.critical = 0,
@@ -309,6 +341,8 @@ class DuelPlayerResult {
 
   final String streamId;
   final String playerName;
+  final String difficulty;
+  final String level;
   final double achievement;
   final String rank;
   final int critical;
@@ -325,6 +359,8 @@ class DuelPlayerResult {
     return DuelPlayerResult(
       streamId: json['streamId'] as String? ?? '',
       playerName: json['playerName'] as String? ?? '',
+      difficulty: json['difficulty'] as String? ?? '',
+      level: json['level'] as String? ?? '',
       achievement: (json['achievement'] as num?)?.toDouble() ?? 0.0,
       rank: json['rank'] as String? ?? '',
       critical: (json['critical'] as num?)?.toInt() ?? 0,

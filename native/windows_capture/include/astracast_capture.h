@@ -45,6 +45,7 @@ typedef struct AstraStreamConfig {
     char ingestHost[64];    // e.g. "127.0.0.1" (empty = benchmark/dry-run mode)
     int32_t ingestPort;     // loopback TCP ingest port from astracast-core
     char ingestToken[128];  // per-stream auth token
+    int32_t captureAudio;   // 1 = capture system loopback audio (48kHz stereo PCM16), 0 = video-only
 } AstraStreamConfig;
 
 typedef struct AstraStreamStats {

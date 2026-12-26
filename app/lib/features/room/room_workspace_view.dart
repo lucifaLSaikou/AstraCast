@@ -24,6 +24,90 @@ class RoomWorkspaceView extends StatefulWidget {
 class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
   AstraCastController get controller => widget.controller;
   int _sidebarTab = 0; // 0 = 成员列表, 1 = 星域聊天室
+  String _promptedNotifRoomCode = '';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _maybePromptNotificationPermission());
+  }
+
+  Future<void> _maybePromptNotificationPermission() async {
+    if (!mounted) return;
+    final room = controller.currentRoom;
+    if (room == null || !room.astrodxDuel) return;
+    if (_promptedNotifRoomCode == room.roomCode) return;
+    await controller.refreshNotificationPermission();
+    if (!mounted) return;
+    final status = controller.notificationPermissionStatus;
+    if (status == 'granted') return;
+    _promptedNotifRoomCode = room.roomCode;
+
+    final needsSettings = status == 'denied' || status == 'channel_muted';
+    await showDialog<void>(
+      context: context,
+      barrierColor: const Color(0xAA02040D),
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.transparent,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: NebulaGlassCard(
+            highlight: true,
+            backgroundColor: const Color(0xEC0C132D),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.notifications_active_rounded, color: AstraColors.supernovaGold, size: 24),
+                    SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        '开启系统消息推送通知',
+                        style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Colors.white),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  status == 'channel_muted'
+                      ? '检测到「AstroDX 对决阶段提醒」渠道的横幅/声音已被系统关闭。切入游戏后软件内提示不可见，请前往系统设置开启悬浮横幅通知，以便实时收到排名结算和开曲提醒！'
+                      : '游玩 AstroDX 时软件位于后台，无法看到软件内提示。请授权 AstraCast 发送系统级通知横幅（结算排名、返回选曲与下一局就绪提醒），我们不会在对局进行中打扰你。',
+                  style: const TextStyle(fontSize: 13, color: AstraColors.stardustSecondary, height: 1.5),
+                ),
+                const SizedBox(height: 18),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  children: [
+                    TextButton(
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      child: const Text('稍后再说'),
+                    ),
+                    const SizedBox(width: 10),
+                    AstraGradientButton(
+                      label: needsSettings ? '去系统设置开启' : '立即授权通知',
+                      icon: needsSettings ? Icons.settings_rounded : Icons.check_circle_outline_rounded,
+                      compact: true,
+                      onPressed: () async {
+                        Navigator.of(ctx).pop();
+                        if (needsSettings) {
+                          await controller.openSystemNotificationSettings();
+                        } else {
+                          await controller.requestSystemNotificationPermission();
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
   void _openMobileChatSheet(BuildContext context) {
     showModalBottomSheet<void>(
@@ -344,19 +428,10 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
                     ),
                     const SizedBox(height: 10),
                   ],
-                  if (controller.latestDuelNotice != null && !controller.isDuelSpectating) ...[
-                    _buildRoomAlertBanner(
-                      color: controller.latestDuelNotice!.stage == 'STREAM_STALLED'
-                          ? AstraColors.redshiftAlert
-                          : (controller.latestDuelNotice!.stage == 'RESULTS_READY'
-                              ? AstraColors.supernovaGold
-                              : AstraColors.emeraldSignal),
-                      message: controller.latestDuelNotice!.body.isNotEmpty
-                          ? '${controller.latestDuelNotice!.title} · ${controller.latestDuelNotice!.body}'
-                          : controller.latestDuelNotice!.title,
-                      icon: Icons.notifications_active_rounded,
-                      onDismiss: controller.clearDuelNotice,
-                    ),
+                  if (room.astrodxDuel &&
+                      controller.notificationPermissionStatus != 'granted' &&
+                      controller.notificationPermissionStatus != 'unknown') ...[
+                    _buildNotifPermissionBar(context),
                     const SizedBox(height: 10),
                   ],
                   if (controller.isPublishing) ...[
@@ -579,6 +654,43 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
                 showAstraBroadcastPicker(context, controller);
               }
             },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildNotifPermissionBar(BuildContext context) {
+    final status = controller.notificationPermissionStatus;
+    final needsSettings = status == 'denied' || status == 'channel_muted';
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: AstraColors.supernovaGold.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: AstraColors.supernovaGold.withValues(alpha: 0.55)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.notifications_off_rounded, color: AstraColors.supernovaGold, size: 18),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              status == 'channel_muted'
+                  ? '系统横幅通知渠道被静音，请前往设置开启悬浮通知以在游戏后台接收结算提醒'
+                  : '尚未开启系统消息通知权限，切入游戏后将无法看到结算与下一局提醒',
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AstraColors.supernovaGold),
+            ),
+          ),
+          TextButton(
+            onPressed: () {
+              if (needsSettings) {
+                controller.openSystemNotificationSettings();
+              } else {
+                controller.requestSystemNotificationPermission();
+              }
+            },
+            child: Text(needsSettings ? '去设置开启' : '立即授权'),
           ),
         ],
       ),
@@ -990,21 +1102,12 @@ class _RoomWorkspaceViewState extends State<RoomWorkspaceView> {
               ),
             ),
 
-          if (controller.latestDuelNotice != null)
+          if (room.astrodxDuel &&
+              controller.notificationPermissionStatus != 'granted' &&
+              controller.notificationPermissionStatus != 'unknown')
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-              child: _buildRoomAlertBanner(
-                color: controller.latestDuelNotice!.stage == 'STREAM_STALLED'
-                    ? AstraColors.redshiftAlert
-                    : (controller.latestDuelNotice!.stage == 'RESULTS_READY'
-                        ? AstraColors.supernovaGold
-                        : AstraColors.emeraldSignal),
-                message: controller.latestDuelNotice!.body.isNotEmpty
-                    ? '${controller.latestDuelNotice!.title} · ${controller.latestDuelNotice!.body}'
-                    : controller.latestDuelNotice!.title,
-                icon: Icons.notifications_active_rounded,
-                onDismiss: controller.clearDuelNotice,
-              ),
+              child: _buildNotifPermissionBar(context),
             ),
 
           if (controller.isPublishing)
@@ -1411,7 +1514,7 @@ class _LiveStreamCard extends StatelessWidget {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      '${stream.codec} · ${stream.viewerCount} 人观看 · 点击进入影院',
+                      '${stream.codec}${stream.hasAudio ? " · 🔊 有声" : ""} · ${stream.viewerCount} 人观看 · 点击进入影院',
                       style: const TextStyle(
                         fontSize: 11,
                         color: AstraColors.stardustSecondary,

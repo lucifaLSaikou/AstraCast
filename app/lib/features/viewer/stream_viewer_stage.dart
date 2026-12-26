@@ -261,6 +261,22 @@ class _StreamViewerStageState extends State<StreamViewerStage> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             _DockIconButton(
+                              icon: widget.controller.viewerAudioEnabled
+                                  ? Icons.volume_up_rounded
+                                  : Icons.volume_off_rounded,
+                              tooltip: widget.controller.watchingStreamHasAudio
+                                  ? (widget.controller.viewerAudioEnabled ? '关闭共享音频' : '开启共享音频')
+                                  : '当前投映未携带音频（可点击预设开关）',
+                              color: widget.controller.watchingStreamHasAudio &&
+                                      widget.controller.viewerAudioEnabled
+                                  ? AstraColors.emeraldSignal
+                                  : AstraColors.stardustMuted,
+                              onPressed: () {
+                                _bumpHud();
+                                widget.controller.toggleViewerAudio();
+                              },
+                            ),
+                            _DockIconButton(
                               icon: _fillMode
                                   ? Icons.fit_screen_rounded
                                   : Icons.aspect_ratio_rounded,

@@ -1,8 +1,9 @@
 module astracast-core
 
-go 1.24
+go 1.24.11
 
 require (
+	github.com/darui3018823/opus v1.9.1
 	github.com/gorilla/websocket v1.5.3
 	github.com/pion/interceptor v0.1.37
 	github.com/pion/rtcp v1.2.15

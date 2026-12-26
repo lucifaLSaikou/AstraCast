@@ -20,19 +20,30 @@ const (
 	MaxNoticeBytes          = 4096
 	FlagKeyframe     uint8  = 1 << 0
 	FlagCodecConfig  uint8  = 1 << 1
+	FlagAudio        uint8  = 1 << 2
+	CodecH264        uint8  = 0
+	CodecHEVC        uint8  = 1
+	CodecOpus        uint8  = 2
+	CodecPCM16       uint8  = 3
 	CtrlReqKeyframe  byte   = 'K'
 	CtrlSetBitrate   byte   = 'B'
-	CtrlNotice       byte   = 'N' // [CtrlNotice][uint16 LE len][utf8 json {"title","body"}]
+	CtrlNotice       byte   = 'N' // [CtrlNotice][uint16 LE len][utf8 json {"id","title","body"}]
 	handshakeTimeout        = 10 * time.Second
 )
 
-// EncodedFrame represents one Annex-B H.264/HEVC access unit delivered from native hardware encoder.
+// EncodedFrame represents one encoded video (Annex-B H.264/HEVC) or audio (Opus/PCM16) frame delivered from native hardware ingest.
 type EncodedFrame struct {
 	Data       []byte
 	Duration   time.Duration
 	IsKeyframe bool
 	IsConfig   bool
-	CodecID    uint8 // 0 = H264, 1 = HEVC
+	IsAudioFlag bool
+	CodecID    uint8 // 0 = H264, 1 = HEVC, 2 = Opus, 3 = PCM16 LE 48kHz stereo
+}
+
+// IsAudio reports whether this frame carries audio data rather than video.
+func (f EncodedFrame) IsAudio() bool {
+	return f.IsAudioFlag || f.CodecID == CodecOpus || f.CodecID == CodecPCM16
 }
 
 // Session represents an authorized native hardware ingest connection for one stream.
@@ -83,9 +94,9 @@ func (s *Session) SuggestBitrateKbps(kbps uint32) {
 	}
 }
 
-// SendNotice sends a framed reverse notification ('N' + uint16 LE len + UTF-8 JSON {"title","body"})
-// to iOS ReplayKit extensions so players see native banners even while the Flutter app is backgrounded.
-func (s *Session) SendNotice(title, body string) error {
+// SendNotice sends a framed reverse notification ('N' + uint16 LE len + UTF-8 JSON {"id","title","body"})
+// to iOS/Android native capture extensions so players see OS banners even while the Flutter app is backgrounded.
+func (s *Session) SendNotice(id, title, body string) error {
 	s.mu.Lock()
 	c := s.conn
 	s.mu.Unlock()
@@ -93,10 +104,13 @@ func (s *Session) SendNotice(title, body string) error {
 		return net.ErrClosed
 	}
 
-	payload, err := json.Marshal(struct {
+	type noticeWire struct {
+		ID    string `json:"id,omitempty"`
 		Title string `json:"title"`
 		Body  string `json:"body"`
-	}{
+	}
+	payload, err := json.Marshal(noticeWire{
+		ID:    id,
 		Title: title,
 		Body:  body,
 	})
@@ -111,10 +125,8 @@ func (s *Session) SendNotice(title, body string) error {
 				cut--
 			}
 			runes = runes[:cut]
-			payload, err = json.Marshal(struct {
-				Title string `json:"title"`
-				Body  string `json:"body"`
-			}{
+			payload, err = json.Marshal(noticeWire{
+				ID:    id,
 				Title: title,
 				Body:  string(runes),
 			})
@@ -337,11 +349,12 @@ func (s *Server) handleConn(conn net.Conn) {
 
 		if sess.OnFrame != nil {
 			sess.OnFrame(EncodedFrame{
-				Data:       payload,
-				Duration:   dur,
-				IsKeyframe: (flags & FlagKeyframe) != 0,
-				IsConfig:   (flags & FlagCodecConfig) != 0,
-				CodecID:    codecID,
+				Data:        payload,
+				Duration:    dur,
+				IsKeyframe:  (flags & FlagKeyframe) != 0,
+				IsConfig:    (flags & FlagCodecConfig) != 0,
+				IsAudioFlag: (flags & FlagAudio) != 0,
+				CodecID:     codecID,
 			})
 		}
 	}

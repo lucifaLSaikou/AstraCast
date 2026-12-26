@@ -24,17 +24,17 @@
     }
 
     // ========================================================================
-    // 1. DuelAudioSyncEngine: Rolling 14s Spectral Onset Flux + ±10s Auto-Sync
+    // 1. DuelAudioSyncEngine: Native <audio> Playback (OBS CEF safe!) +
+    //    Rolling 14s Spectral Onset Flux & ±10s Audio Cross-Correlation Sync
     // ========================================================================
     class DuelAudioSyncEngine {
         constructor() {
             this.ctx = null;
-            this.compressor = null;
-            this.masterGain = null;
-            this.tracks = new Map(); // streamId -> { audioTrackId, dummyEl, source, gain, analyser, freqBuf, prevSpec, timeBuf, onsetRing, ringIdx, ringCount, activeMs }
+            this.tracks = new Map(); // streamId -> { audioTrackId, playEl, source, analyser, sinkGain, freqBuf, prevSpec, timeBuf, onsetRing, ringIdx, ringCount, rmsLevel, blocked }
             this.sampleTimer = null;
             this.stepMs = 10; // 100Hz onset sampling
             this.ringSize = 1400; // 14 seconds rolling history
+            this.audioBlocked = false;
             this.config = {
                 mode: 'SINGLE_FOCUS', // SINGLE_FOCUS | MIX_SYNC
                 focusStreamId: null,
@@ -48,18 +48,6 @@
                 const AC = global.AudioContext || global.webkitAudioContext;
                 if (!AC) return null;
                 this.ctx = new AC({ latencyHint: 'interactive', sampleRate: 48000 });
-                this.compressor = this.ctx.createDynamicsCompressor();
-                this.compressor.threshold.value = -14;
-                this.compressor.knee.value = 18;
-                this.compressor.ratio.value = 6;
-                this.compressor.attack.value = 0.003;
-                this.compressor.release.value = 0.15;
-
-                this.masterGain = this.ctx.createGain();
-                this.masterGain.gain.value = this.config.muted ? 0 : this.config.masterVolume;
-
-                this.compressor.connect(this.masterGain);
-                this.masterGain.connect(this.ctx.destination);
                 this._startSamplingLoop();
             }
             return this.ctx;
@@ -70,11 +58,44 @@
             if (ctx && ctx.state === 'suspended') {
                 try { await ctx.resume(); } catch (_) {}
             }
+            let blocked = false;
+            for (const entry of this.tracks.values()) {
+                if (entry.playEl && entry.playEl.paused) {
+                    try {
+                        await entry.playEl.play();
+                        entry.blocked = false;
+                    } catch (_) {
+                        entry.blocked = true;
+                        blocked = true;
+                    }
+                }
+            }
+            this.audioBlocked = blocked;
+            this.applyRouting();
             return ctx ? ctx.state : 'unavailable';
         }
 
         isSuspended() {
-            return !this.ctx || this.ctx.state !== 'running';
+            return this.audioBlocked || !this.ctx || this.ctx.state !== 'running';
+        }
+
+        isAudioBlocked() {
+            return this.audioBlocked;
+        }
+
+        hasAnyPlayableAudio() {
+            return this.tracks.size > 0;
+        }
+
+        getActiveFocusId() {
+            if (this.tracks.size === 0) return null;
+            if (this.config.mode === 'SINGLE_FOCUS') {
+                if (this.config.focusStreamId && this.tracks.has(this.config.focusStreamId)) {
+                    return this.config.focusStreamId;
+                }
+                return this.tracks.keys().next().value || null;
+            }
+            return this.config.focusStreamId || this.tracks.keys().next().value || null;
         }
 
         attachStream(streamId, mediaStream) {
@@ -86,55 +107,90 @@
             if (existing && existing.audioTrackId === audioTracks[0].id) return;
             if (existing) this.detachStream(streamId);
 
-            const ctx = this.ensureContext();
-            if (!ctx) return;
-
+            // Native <audio> element drives actual speaker/OBS CEF output (bypasses crbug.com/933677
+            // and preserves browser WebRTC native lip-sync with the delayed <video> track!).
             const audioOnly = new MediaStream([audioTracks[0]]);
-            const dummyEl = document.createElement('audio');
-            dummyEl.muted = true;
-            dummyEl.autoplay = true;
-            dummyEl.playsInline = true;
-            dummyEl.srcObject = audioOnly;
-            dummyEl.play().catch(() => {});
+            const playEl = document.createElement('audio');
+            playEl.autoplay = true;
+            playEl.playsInline = true;
+            playEl.muted = true; // unmuted selectively by applyRouting()
+            playEl.volume = Math.max(0, Math.min(1, Number(this.config.masterVolume ?? 1.0)));
+            playEl.srcObject = audioOnly;
+            playEl.style.display = 'none';
+            if (typeof document !== 'undefined' && document.body) {
+                document.body.appendChild(playEl);
+            }
 
-            const source = ctx.createMediaStreamSource(audioOnly);
-            // Tap analyser BEFORE mute/gain so we continuously capture onset envelopes even for non-focused players!
-            const analyser = ctx.createAnalyser();
-            analyser.fftSize = 256;
-            analyser.smoothingTimeConstant = 0.35;
-
-            const gain = ctx.createGain();
-            source.connect(analyser);
-            analyser.connect(gain);
-            gain.connect(this.compressor);
-
-            const freqBins = analyser.frequencyBinCount;
-            this.tracks.set(streamId, {
+            const entry = {
                 streamId,
                 audioTrackId: audioTracks[0].id,
-                dummyEl,
-                source,
-                analyser,
-                gain,
-                freqBuf: new Uint8Array(freqBins),
-                prevSpec: new Float32Array(freqBins),
-                timeBuf: new Float32Array(analyser.fftSize),
+                playEl,
+                source: null,
+                analyser: null,
+                sinkGain: null,
+                freqBuf: new Uint8Array(128),
+                prevSpec: new Float32Array(128),
+                timeBuf: new Float32Array(256),
                 onsetRing: new Float32Array(this.ringSize),
                 ringIdx: 0,
                 ringCount: 0,
-                rmsLevel: 0
-            });
+                rmsLevel: 0,
+                blocked: false
+            };
+
+            const ctx = this.ensureContext();
+            if (ctx) {
+                try {
+                    const source = ctx.createMediaStreamSource(audioOnly);
+                    const analyser = ctx.createAnalyser();
+                    analyser.fftSize = 256;
+                    analyser.smoothingTimeConstant = 0.35;
+                    // Route analyser to a zero-gain sink so Chromium keeps pulling samples without double output
+                    const sinkGain = ctx.createGain();
+                    sinkGain.gain.value = 0.0;
+                    source.connect(analyser);
+                    analyser.connect(sinkGain);
+                    sinkGain.connect(ctx.destination);
+
+                    entry.source = source;
+                    entry.analyser = analyser;
+                    entry.sinkGain = sinkGain;
+                    entry.freqBuf = new Uint8Array(analyser.frequencyBinCount);
+                    entry.prevSpec = new Float32Array(analyser.frequencyBinCount);
+                    entry.timeBuf = new Float32Array(analyser.fftSize);
+                    if (ctx.state === 'suspended') {
+                        ctx.resume().catch(() => {});
+                    }
+                } catch (_) {}
+            }
+
+            this.tracks.set(streamId, entry);
             this.applyRouting();
+
+            playEl.play().then(() => {
+                entry.blocked = false;
+                this.audioBlocked = Array.from(this.tracks.values()).some(t => t.blocked);
+            }).catch(() => {
+                entry.blocked = true;
+                this.audioBlocked = true;
+            });
         }
 
         detachStream(streamId) {
             const e = this.tracks.get(streamId);
             if (!e) return;
-            try { e.source.disconnect(); } catch (_) {}
-            try { e.analyser.disconnect(); } catch (_) {}
-            try { e.gain.disconnect(); } catch (_) {}
-            try { e.dummyEl.pause(); e.dummyEl.srcObject = null; } catch (_) {}
+            try { e.source?.disconnect(); } catch (_) {}
+            try { e.analyser?.disconnect(); } catch (_) {}
+            try { e.sinkGain?.disconnect(); } catch (_) {}
+            try {
+                if (e.playEl) {
+                    e.playEl.pause();
+                    e.playEl.srcObject = null;
+                    e.playEl.remove();
+                }
+            } catch (_) {}
             this.tracks.delete(streamId);
+            this.audioBlocked = Array.from(this.tracks.values()).some(t => t.blocked);
             this.applyRouting();
         }
 
@@ -144,22 +200,18 @@
         }
 
         applyRouting() {
-            if (!this.ctx) return;
-            const now = this.ctx.currentTime;
-            const masterVol = this.config.muted ? 0 : Math.max(0, Math.min(2, Number(this.config.masterVolume ?? 1.0)));
-            this.masterGain.gain.cancelScheduledValues(now);
-            this.masterGain.gain.setTargetAtTime(masterVol, now, 0.025);
-
-            let focus = this.config.focusStreamId;
-            if (this.config.mode === 'SINGLE_FOCUS' && (!focus || !this.tracks.has(focus))) {
-                focus = this.tracks.keys().next().value || null;
-            }
+            const masterVol = this.config.muted ? 0 : Math.max(0, Math.min(1, Number(this.config.masterVolume ?? 1.0)));
+            const focus = this.getActiveFocusId();
+            const mixCount = Math.max(1, this.tracks.size);
             for (const [sid, entry] of this.tracks.entries()) {
-                const targetGain = this.config.mode === 'MIX_SYNC'
-                    ? (1.0 / Math.sqrt(Math.max(1, this.tracks.size)))
-                    : (sid === focus ? 1.0 : 0.0);
-                entry.gain.gain.cancelScheduledValues(now);
-                entry.gain.gain.setTargetAtTime(targetGain, now, 0.03);
+                if (!entry.playEl) continue;
+                const audible = !this.config.muted && masterVol > 0.001 &&
+                    (this.config.mode === 'MIX_SYNC' || sid === focus);
+                entry.playEl.muted = !audible;
+                const targetVol = this.config.mode === 'MIX_SYNC'
+                    ? (masterVol / Math.sqrt(mixCount))
+                    : masterVol;
+                entry.playEl.volume = Math.max(0, Math.min(1, targetVol));
             }
         }
 
@@ -167,6 +219,7 @@
             if (this.sampleTimer) clearInterval(this.sampleTimer);
             this.sampleTimer = setInterval(() => {
                 for (const entry of this.tracks.values()) {
+                    if (!entry.analyser) continue;
                     entry.analyser.getByteFrequencyData(entry.freqBuf);
                     // Focus on musical beat/melody bins (bins 1..48 ≈ 180Hz..9kHz at 48kHz/256)
                     let flux = 0;

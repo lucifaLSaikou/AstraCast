@@ -406,6 +406,7 @@ type timedSample struct {
 type delayedSamplePacer struct {
 	streamID     string
 	track        *webrtc.TrackLocalStaticSample
+	isVideo      bool
 	onRequestIDR func()
 
 	mu           sync.Mutex
@@ -426,9 +427,20 @@ func newDelayedSamplePacer(
 	onRequestIDR func(),
 	initialDelay time.Duration,
 ) *delayedSamplePacer {
+	return newDelayedSamplePacerWithKind(streamID, track, true, onRequestIDR, initialDelay)
+}
+
+func newDelayedSamplePacerWithKind(
+	streamID string,
+	track *webrtc.TrackLocalStaticSample,
+	isVideo bool,
+	onRequestIDR func(),
+	initialDelay time.Duration,
+) *delayedSamplePacer {
 	p := &delayedSamplePacer{
 		streamID:     streamID,
 		track:        track,
+		isVideo:      isVideo,
 		onRequestIDR: onRequestIDR,
 		targetDelay:  clampDelay(initialDelay),
 		notifyCh:     make(chan struct{}, 1),
@@ -443,7 +455,7 @@ func (p *delayedSamplePacer) SetDelay(d time.Duration) {
 	p.mu.Lock()
 	prev := p.targetDelay
 	p.targetDelay = clamped
-	if clamped < prev && prev-clamped >= fastForwardThreshold {
+	if p.isVideo && clamped < prev && prev-clamped >= fastForwardThreshold {
 		p.needKeyframe = true
 	}
 	p.mu.Unlock()
@@ -489,7 +501,7 @@ func (p *delayedSamplePacer) Push(data []byte, frame ingest.EncodedFrame) {
 }
 
 func (p *delayedSamplePacer) SeedKeyframe(kf []byte) {
-	if len(kf) == 0 {
+	if !p.isVideo || len(kf) == 0 {
 		return
 	}
 	p.mu.Lock()
@@ -501,6 +513,9 @@ func (p *delayedSamplePacer) SeedKeyframe(kf []byte) {
 }
 
 func (p *delayedSamplePacer) ReplayLastKeyframe() {
+	if !p.isVideo {
+		return
+	}
 	p.mu.Lock()
 	if p.closed || len(p.lastKF) == 0 {
 		p.mu.Unlock()
@@ -567,30 +582,47 @@ func (p *delayedSamplePacer) flushDue() {
 	cutoff := now.Add(-p.targetDelay)
 
 	if p.buf[0].arrivedAt.Before(cutoff.Add(-fastForwardThreshold)) {
-		kfIdx := -1
-		for i := len(p.buf) - 1; i >= 0; i-- {
-			if p.buf[i].arrivedAt.After(cutoff) {
-				continue
+		if !p.isVideo {
+			// Audio: every Opus packet is independent; drop stale packets up to cutoff - 40ms.
+			keepFrom := 0
+			audioFloor := cutoff.Add(-40 * time.Millisecond)
+			for keepFrom < len(p.buf) && p.buf[keepFrom].arrivedAt.Before(audioFloor) {
+				p.totalBytes -= len(p.buf[keepFrom].data)
+				keepFrom++
 			}
-			if p.buf[i].isKeyframe {
-				kfIdx = i
-				break
+			if keepFrom > 0 {
+				p.buf = append([]timedSample(nil), p.buf[keepFrom:]...)
 			}
-		}
-		if kfIdx > 0 {
-			for i := 0; i < kfIdx; i++ {
-				p.totalBytes -= len(p.buf[i].data)
+		} else {
+			kfIdx := -1
+			for i := len(p.buf) - 1; i >= 0; i-- {
+				if p.buf[i].arrivedAt.After(cutoff) {
+					continue
+				}
+				if p.buf[i].isKeyframe {
+					kfIdx = i
+					break
+				}
 			}
-			p.buf = append([]timedSample(nil), p.buf[kfIdx:]...)
-			p.needKeyframe = false
-		} else if p.needKeyframe {
-			p.needKeyframe = false
-			requestIDR = true
+			if kfIdx > 0 {
+				for i := 0; i < kfIdx; i++ {
+					p.totalBytes -= len(p.buf[i].data)
+				}
+				p.buf = append([]timedSample(nil), p.buf[kfIdx:]...)
+				p.needKeyframe = false
+			} else if p.needKeyframe {
+				p.needKeyframe = false
+				requestIDR = true
+			}
 		}
 	}
 
+	maxBatch := 16
+	if !p.isVideo {
+		maxBatch = 32
+	}
 	emitCount := 0
-	for emitCount < len(p.buf) && emitCount < 16 && !p.buf[emitCount].arrivedAt.After(cutoff) {
+	for emitCount < len(p.buf) && emitCount < maxBatch && !p.buf[emitCount].arrivedAt.After(cutoff) {
 		p.totalBytes -= len(p.buf[emitCount].data)
 		emitCount++
 	}
@@ -604,9 +636,11 @@ func (p *delayedSamplePacer) flushDue() {
 			copy(p.buf, p.buf[emitCount:])
 			p.buf = p.buf[:remaining]
 		}
-		for _, s := range toEmit {
-			if s.isKeyframe && len(s.data) > 0 {
-				p.lastKF = append(p.lastKF[:0], s.data...)
+		if p.isVideo {
+			for _, s := range toEmit {
+				if s.isKeyframe && len(s.data) > 0 {
+					p.lastKF = append(p.lastKF[:0], s.data...)
+				}
 			}
 		}
 	}

@@ -26,6 +26,7 @@ class IosBroadcastConfigServer {
     required int height,
     required int fps,
     required int bitrateKbps,
+    bool captureAudio = true,
     int listenPort = defaultPort,
     VoidCallback? onFetched,
   }) async {
@@ -40,6 +41,7 @@ class IosBroadcastConfigServer {
       'height': height,
       'fps': fps,
       'bitrateKbps': bitrateKbps,
+      'captureAudio': captureAudio,
     });
     _payloadBytes = utf8.encode(payloadJson);
 

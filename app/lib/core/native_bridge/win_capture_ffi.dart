@@ -50,6 +50,8 @@ final class _AstraStreamConfigNative extends Struct {
   external int ingestPort;
   @Array(128)
   external Array<Uint8> ingestToken;
+  @Int32()
+  external int captureAudio;
 }
 
 final class _AstraStreamStatsNative extends Struct {
@@ -204,6 +206,7 @@ class WindowsNativeCaptureBridge {
     required String ingestHost,
     required int ingestPort,
     required String ingestToken,
+    bool captureAudio = true,
   }) {
     if (!tryLoad() || _startStream == null) return false;
     final ptr = calloc<_AstraStreamConfigNative>();
@@ -221,6 +224,7 @@ class WindowsNativeCaptureBridge {
       _writeFixedUtf8(ref.ingestHost, 64, ingestHost);
       ref.ingestPort = ingestPort;
       _writeFixedUtf8(ref.ingestToken, 128, ingestToken);
+      ref.captureAudio = captureAudio ? 1 : 0;
       return _startStream!(ptr) == 0;
     } finally {
       calloc.free(ptr);

@@ -122,8 +122,6 @@ class _DuelSpectatorStageState extends State<DuelSpectatorStage> {
       child: Column(
         children: [
           _buildDuelTopBar(context, room, duel, streams.length, isResults, isCompact),
-          if (controller.latestDuelNotice != null)
-            _buildStageNoticeBanner(controller.latestDuelNotice!),
           Expanded(
             child: Padding(
               padding: EdgeInsets.fromLTRB(isCompact ? 10 : 14, 6, isCompact ? 10 : 14, 10),
@@ -149,54 +147,12 @@ class _DuelSpectatorStageState extends State<DuelSpectatorStage> {
                           children: [
                             Expanded(child: _buildGameplayGrid(context, streams, duel, isCompact)),
                             const SizedBox(height: 10),
-                            _buildNowPlayingBar(duel.song, isCompact),
+                            _buildNowPlayingBar(duel, isCompact),
                           ],
                         ),
                       ),
               ),
             ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildStageNoticeBanner(DuelStageNotice notice) {
-    final isResults = notice.stage == 'RESULTS_READY' || notice.stage == 'PLAYER_SETTLED';
-    final isWarn = notice.stage == 'STREAM_STALLED';
-    final accent = isWarn
-        ? AstraColors.redshiftAlert
-        : (isResults ? AstraColors.supernovaGold : AstraColors.emeraldSignal);
-
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 260),
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-      decoration: BoxDecoration(
-        color: accent.withValues(alpha: 0.16),
-        border: Border(bottom: BorderSide(color: accent.withValues(alpha: 0.55))),
-      ),
-      child: Row(
-        children: [
-          Icon(
-            isWarn
-                ? Icons.warning_amber_rounded
-                : (isResults ? Icons.emoji_events_rounded : Icons.notifications_active_rounded),
-            size: 16,
-            color: accent,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              notice.body.isNotEmpty ? '${notice.title} · ${notice.body}' : notice.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: accent),
-            ),
-          ),
-          InkWell(
-            onTap: controller.clearDuelNotice,
-            child: Icon(Icons.close_rounded, size: 16, color: accent),
           ),
         ],
       ),
@@ -301,14 +257,107 @@ class _DuelSpectatorStageState extends State<DuelSpectatorStage> {
             runSpacing: 6,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              _StageActionChip(
-                icon: Icons.cast_connected_rounded,
-                label: '复制 OBS 源',
-                accentColor: AstraColors.emeraldSignal,
-                onTap: () => _copyUrl(
-                  context,
-                  controller.duelWebStageUrl(obs: true, useShareableHost: true),
-                  '一体化全自动 OBS 浏览器源地址',
+              Builder(builder: (_) {
+                final focusId = controller.activeDuelAudioFocusId();
+                final focusStream = focusId == null
+                    ? null
+                    : room.streams.where((s) => s.streamId == focusId).firstOrNull;
+                final label = controller.duelSpectatorMuted
+                    ? '已静音'
+                    : (focusStream != null ? '音频: ${focusStream.publisherName}' : '等待音频');
+                return _StageActionChip(
+                  icon: controller.duelSpectatorMuted
+                      ? Icons.volume_off_rounded
+                      : Icons.volume_up_rounded,
+                  label: label,
+                  accentColor: controller.duelSpectatorMuted
+                      ? AstraColors.stardustMuted
+                      : AstraColors.starlightCyan,
+                  onTap: () => controller.toggleDuelSpectatorMute(),
+                );
+              }),
+              PopupMenuButton<String>(
+                tooltip: '复制 OBS 浏览器源',
+                color: const Color(0xF50B1128),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: const BorderSide(color: AstraColors.borderGlow),
+                ),
+                onSelected: (choice) {
+                  if (choice == 'obs_all') {
+                    _copyUrl(
+                      context,
+                      controller.duelWebStageUrl(obs: true, useShareableHost: true),
+                      '一体化 OBS 舞台源 (画面+同步音频)',
+                    );
+                  } else if (choice == 'obs_audio') {
+                    _copyUrl(
+                      context,
+                      controller.duelWebStageUrl(audioOnly: true, useShareableHost: true),
+                      'OBS 独立同步音频源 (建议 420x110)',
+                    );
+                  } else if (choice == 'obs_muted') {
+                    _copyUrl(
+                      context,
+                      controller.duelWebStageUrl(obs: true, muteStage: true, useShareableHost: true),
+                      'OBS 静音舞台源 (配合独立音频源防重音)',
+                    );
+                  }
+                },
+                itemBuilder: (_) => const [
+                  PopupMenuItem(
+                    value: 'obs_all',
+                    child: Row(
+                      children: [
+                        Icon(Icons.cast_connected_rounded, size: 16, color: AstraColors.emeraldSignal),
+                        SizedBox(width: 8),
+                        Text('复制 OBS 舞台源 (画面+同步主音频)'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'obs_audio',
+                    child: Row(
+                      children: [
+                        Icon(Icons.graphic_eq_rounded, size: 16, color: AstraColors.starlightCyan),
+                        SizedBox(width: 8),
+                        Text('复制 OBS 独立同步音频源'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem(
+                    value: 'obs_muted',
+                    child: Row(
+                      children: [
+                        Icon(Icons.volume_off_rounded, size: 16, color: AstraColors.stardustSecondary),
+                        SizedBox(width: 8),
+                        Text('复制 OBS 静音舞台源 (&mute=1)'),
+                      ],
+                    ),
+                  ),
+                ],
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xAA101734),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: AstraColors.emeraldSignal.withValues(alpha: 0.45)),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.cast_connected_rounded, size: 14, color: AstraColors.emeraldSignal),
+                      SizedBox(width: 5),
+                      Text(
+                        'OBS 源',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w800,
+                          color: AstraColors.stardustPrimary,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
               PopupMenuButton<String>(
@@ -542,6 +591,17 @@ class _DuelSpectatorStageState extends State<DuelSpectatorStage> {
             final res = duel.results[st.streamId];
             final rate = res != null ? res.achievement : (lp != null && lp.rate > 0 ? lp.rate : null);
             final delayMs = duel.streamDelaysMs[st.streamId] ?? st.syncDelayMs;
+            final pDiff = res?.difficulty.isNotEmpty == true
+                ? res!.difficulty
+                : (lp?.difficulty ?? '');
+            final pLevel = res?.level.isNotEmpty == true
+                ? res!.level
+                : (lp?.level ?? '');
+            final resolvedLv = pLevel.isNotEmpty
+                ? pLevel
+                : (pDiff.isNotEmpty ? (duel.song?.levels[pDiff] ?? '') : '');
+            final hasAudio = (slot?.audioTrack != null) || st.hasAudio;
+            final isAudioFocus = hasAudio && controller.activeDuelAudioFocusId() == st.streamId;
 
             return _DuelPlayerCard(
               stream: st,
@@ -551,6 +611,11 @@ class _DuelSpectatorStageState extends State<DuelSpectatorStage> {
               rank: rank,
               rate: rate,
               leaderRate: leaderRate,
+              difficulty: pDiff,
+              level: resolvedLv,
+              hasAudio: hasAudio,
+              isAudioFocus: isAudioFocus,
+              spectatorMuted: controller.duelSpectatorMuted,
               screenState: res != null ? 'RESULT' : (lp?.screenState ?? ''),
               isReconnecting: res == null && (lp?.streamStatus == 'RECONNECTING'),
               delayMs: delayMs,
@@ -565,12 +630,28 @@ class _DuelSpectatorStageState extends State<DuelSpectatorStage> {
   }
 
   // ===========================================================================
-  // Bottom Now-Playing Song Bar
+  // Bottom Now-Playing Song Bar (All-Difficulty Constants Strip)
   // ===========================================================================
-  Widget _buildNowPlayingBar(DuelSongInfo? song, bool isCompact) {
+  Set<String> _collectActiveDiffs(DuelState duel) {
+    final active = <String>{};
+    for (final lp in duel.livePlayers.values) {
+      if (lp.difficulty.isNotEmpty) active.add(lp.difficulty);
+    }
+    for (final r in duel.results.values) {
+      if (r.difficulty.isNotEmpty) active.add(r.difficulty);
+    }
+    if (active.isEmpty && duel.song != null && duel.song!.difficulty.isNotEmpty) {
+      active.add(duel.song!.difficulty);
+    }
+    return active;
+  }
+
+  Widget _buildNowPlayingBar(DuelState duel, bool isCompact) {
+    final song = duel.song;
     final hasSong = song != null && song.title.isNotEmpty;
     final coverWidget = hasSong ? _buildCoverImage(song.coverUrl, 58) : null;
-    final songKey = ValueKey<String>(hasSong ? '${song.chartId}_${song.title}_${song.difficulty}_${song.level}' : 'np_empty');
+    final songKey = ValueKey<String>(hasSong ? '${song.chartId}_${song.title}' : 'np_empty');
+    final activeDiffs = _collectActiveDiffs(duel);
 
     return AnimatedSwitcher(
       duration: const Duration(milliseconds: 340),
@@ -664,9 +745,9 @@ class _DuelSpectatorStageState extends State<DuelSpectatorStage> {
                 ],
               ),
             ),
-            if (hasSong && (song.difficulty.isNotEmpty || song.level.isNotEmpty)) ...[
+            if (hasSong && (song.levels.isNotEmpty || song.difficulty.isNotEmpty || song.level.isNotEmpty)) ...[
               const SizedBox(width: 10),
-              _DifficultyBadge(difficulty: song.difficulty, level: song.level),
+              _AllDifficultyStrip(song: song, activeDiffs: activeDiffs, compact: isCompact),
             ],
           ],
         ),
@@ -774,8 +855,8 @@ class _DuelSpectatorStageState extends State<DuelSpectatorStage> {
                   );
                 }),
               ],
-              if (song != null && (song.difficulty.isNotEmpty || song.level.isNotEmpty))
-                _DifficultyBadge(difficulty: song.difficulty, level: song.level),
+              if (song != null && (song.levels.isNotEmpty || song.difficulty.isNotEmpty || song.level.isNotEmpty))
+                _AllDifficultyStrip(song: song, activeDiffs: _collectActiveDiffs(duel), compact: isCompact),
             ],
           ),
         ),
@@ -872,7 +953,18 @@ class _DuelSpectatorStageState extends State<DuelSpectatorStage> {
                                 const SizedBox(height: 4),
                                 Wrap(
                                   spacing: 6,
+                                  runSpacing: 4,
                                   children: [
+                                    if (r.difficulty.isNotEmpty || (duel.livePlayers[r.streamId]?.difficulty.isNotEmpty ?? false))
+                                      _DifficultyBadge(
+                                        difficulty: r.difficulty.isNotEmpty
+                                            ? r.difficulty
+                                            : (duel.livePlayers[r.streamId]?.difficulty ?? ''),
+                                        level: r.level.isNotEmpty
+                                            ? r.level
+                                            : (duel.livePlayers[r.streamId]?.level ?? ''),
+                                        compact: true,
+                                      ),
                                     if (r.comboBadge.isNotEmpty)
                                       Container(
                                         padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 1.5),
@@ -1031,6 +1123,11 @@ class _DuelPlayerCard extends StatelessWidget {
     required this.rank,
     required this.rate,
     required this.leaderRate,
+    this.difficulty = '',
+    this.level = '',
+    this.hasAudio = false,
+    this.isAudioFocus = false,
+    this.spectatorMuted = false,
     required this.screenState,
     this.isReconnecting = false,
     required this.delayMs,
@@ -1046,6 +1143,11 @@ class _DuelPlayerCard extends StatelessWidget {
   final int rank;
   final double? rate;
   final double? leaderRate;
+  final String difficulty;
+  final String level;
+  final bool hasAudio;
+  final bool isAudioFocus;
+  final bool spectatorMuted;
   final String screenState;
   final bool isReconnecting;
   final int delayMs;
@@ -1160,6 +1262,35 @@ class _DuelPlayerCard extends StatelessWidget {
                               ),
                             ),
                           ),
+                          if (hasAudio) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: isAudioFocus
+                                    ? const Color(0xDD0E2A4A)
+                                    : const Color(0xCC060A18),
+                                borderRadius: BorderRadius.circular(7),
+                                border: Border.all(
+                                  color: isAudioFocus
+                                      ? AstraColors.starlightCyan
+                                      : AstraColors.borderSubtle,
+                                ),
+                              ),
+                              child: Text(
+                                isAudioFocus
+                                    ? (spectatorMuted ? '🔇 已静音' : '🔊 主音频')
+                                    : '🔈 点切音',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: isAudioFocus
+                                      ? AstraColors.starlightCyan
+                                      : AstraColors.stardustMuted,
+                                ),
+                              ),
+                            ),
+                          ],
                           const Spacer(),
                           if (screenState == 'INTRO' || screenState == 'RESULT') ...[
                             Container(
@@ -1212,6 +1343,17 @@ class _DuelPlayerCard extends StatelessWidget {
                         ],
                       ),
                     ),
+                    // Bottom-left per-player difficulty & level corner badge
+                    if (difficulty.isNotEmpty)
+                      Positioned(
+                        left: 10,
+                        bottom: 10,
+                        child: _DifficultyBadge(
+                          difficulty: difficulty,
+                          level: level,
+                          compact: true,
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -1388,11 +1530,98 @@ class _MiniNudgeBtn extends StatelessWidget {
   }
 }
 
+class _AllDifficultyStrip extends StatelessWidget {
+  const _AllDifficultyStrip({
+    required this.song,
+    required this.activeDiffs,
+    this.compact = false,
+  });
+
+  final DuelSongInfo song;
+  final Set<String> activeDiffs;
+  final bool compact;
+
+  static const _order = [
+    ('Basic', 'BAS', Color(0xFF22C55E), Colors.white),
+    ('Advanced', 'ADV', Color(0xFFF59E0B), Color(0xFF1C1000)),
+    ('Expert', 'EXP', Color(0xFFE11D48), Colors.white),
+    ('Master', 'MAS', Color(0xFF9333EA), Colors.white),
+    ('Re:Master', 'Re:M', Color(0xFFE9D5FF), Color(0xFF3B0764)),
+  ];
+
+  @override
+  Widget build(BuildContext context) {
+    final items = _order.where((o) => song.levels.containsKey(o.$1)).toList();
+    if (items.isEmpty) {
+      return _DifficultyBadge(difficulty: song.difficulty, level: song.level, compact: compact);
+    }
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (int i = 0; i < items.length; i++) ...[
+            if (i > 0) const SizedBox(width: 6),
+            Builder(builder: (_) {
+              final entry = items[i];
+              final isPlaying = activeDiffs.contains(entry.$1);
+              final lv = song.levels[entry.$1] ?? '';
+              return Container(
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 7 : 10,
+                  vertical: compact ? 3 : 5,
+                ),
+                decoration: BoxDecoration(
+                  color: isPlaying ? entry.$3 : const Color(0xCC0D142B),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: entry.$3.withValues(alpha: isPlaying ? 1.0 : 0.55),
+                    width: isPlaying ? 1.8 : 1.0,
+                  ),
+                  boxShadow: isPlaying
+                      ? [BoxShadow(color: entry.$3.withValues(alpha: 0.55), blurRadius: 10)]
+                      : null,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      entry.$2,
+                      style: TextStyle(
+                        fontSize: compact ? 8.5 : 9.5,
+                        fontWeight: FontWeight.w900,
+                        color: isPlaying ? entry.$4 : entry.$3,
+                      ),
+                    ),
+                    Text(
+                      lv,
+                      style: AstraTheme.telemetryStyle.copyWith(
+                        fontSize: compact ? 12 : 14,
+                        fontWeight: FontWeight.w900,
+                        color: isPlaying ? entry.$4 : Colors.white,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
 class _DifficultyBadge extends StatelessWidget {
-  const _DifficultyBadge({required this.difficulty, required this.level});
+  const _DifficultyBadge({
+    required this.difficulty,
+    required this.level,
+    this.compact = false,
+  });
 
   final String difficulty;
   final String level;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -1410,16 +1639,19 @@ class _DifficultyBadge extends StatelessWidget {
     } else if (d.contains('bas')) {
       bg = const Color(0xFF16A34A);
     }
+    final shortName = difficulty == 'Re:Master'
+        ? 'Re:M'
+        : (compact ? difficulty.toUpperCase() : (difficulty.isNotEmpty ? difficulty : 'Master'));
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 12, vertical: compact ? 3 : 6),
       decoration: BoxDecoration(
         color: bg,
-        borderRadius: BorderRadius.circular(10),
-        boxShadow: [BoxShadow(color: bg.withValues(alpha: 0.45), blurRadius: 12)],
+        borderRadius: BorderRadius.circular(compact ? 7 : 10),
+        boxShadow: [BoxShadow(color: bg.withValues(alpha: 0.45), blurRadius: compact ? 8 : 12)],
       ),
       child: Text(
-        '${difficulty.isNotEmpty ? difficulty : "Master"} $level'.trim(),
-        style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w900, color: fg),
+        '$shortName $level'.trim(),
+        style: TextStyle(fontSize: compact ? 11 : 13.5, fontWeight: FontWeight.w900, color: fg),
       ),
     );
   }

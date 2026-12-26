@@ -101,10 +101,10 @@
                         <span>BPM <strong id="npBpm">-</strong></span>
                     </div>
                 </div>
-                <div class="np-diff-pill hidden" id="npDiffPill">Master 14.6</div>
+                <div class="np-diff-strip hidden" id="npDiffStrip"></div>
                 <div class="np-right-stats">
                     <div class="np-stat-item">SOURCE <strong id="npSource">自动识曲待命</strong></div>
-                    <div class="np-stat-item">AUDIO <strong id="npAudioMode">单主声道</strong></div>
+                    <div class="np-stat-item">AUDIO <strong id="npAudioMode">等待音频</strong></div>
                 </div>
             </footer>
         </section>
@@ -126,7 +126,7 @@
                         <span id="resultsCountdownText">5s 后自动返回对决舞台</span>
                         <div class="results-countdown-track"><div class="results-countdown-fill" id="resultsCountdownFill"></div></div>
                     </div>
-                    <div class="np-diff-pill hidden" id="resHeroDiff">Master 14.6</div>
+                    <div class="np-diff-strip hidden" id="resHeroDiffStrip"></div>
                 </div>
             </div>
 
@@ -135,6 +135,23 @@
             </div>
         </section>
 
+    </div>
+</div>
+
+<!-- 独立 OBS 同步音频源浮层（仅 ?mode=audio 时显示） -->
+<div class="audio-only-stage" id="audioOnlyStage">
+    <div class="aos-icon">🔊</div>
+    <div class="aos-meta">
+        <div class="aos-title">AstraCast OBS 同步音频源</div>
+        <div class="aos-focus" id="aosFocusName">等待带音频选手接入...</div>
+        <div class="aos-sub">
+            <span id="aosSyncText">SYNC +0.00s</span>
+            <span>·</span>
+            <span id="aosSongText">待机</span>
+        </div>
+    </div>
+    <div class="aos-vu-bars" id="aosVuBars">
+        <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
     </div>
 </div>
 
@@ -147,7 +164,8 @@
 <div class="director-dock" id="directorDock">
     <div class="dock-status" id="dockStatus">● 全自动引擎就绪</div>
     <div class="dock-sep"></div>
-    <button class="dock-btn btn-sync" onclick="DuelStage.copyObsUrl()">📋 复制 OBS 浏览器源 (一体化全自动)</button>
+    <button class="dock-btn btn-sync" onclick="DuelStage.copyObsUrl()">📋 复制 OBS 舞台源 (画面+同步音频)</button>
+    <button class="dock-btn" onclick="DuelStage.copyObsAudioUrl()">🔊 复制 OBS 独立音频源</button>
     <button class="dock-btn" id="btnOpenDebug" onclick="DuelStage.openDebugModal()">⚙ 故障调试</button>
 </div>
 

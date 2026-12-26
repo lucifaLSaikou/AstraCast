@@ -62,6 +62,7 @@ class _BroadcastPickerContent extends StatefulWidget {
 class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
   late QualityPreset _preset;
   late bool _useNativeWin;
+  late bool _captureAudio;
   CaptureSourceInfo? _selectedWinSource;
   DesktopCapturerSource? _selectedDesktopSource;
 
@@ -75,6 +76,7 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
         : current;
     _useNativeWin = widget.controller.preferNativeWinCapture &&
         widget.controller.canUseWindowsNativeAnywhere;
+    _captureAudio = widget.controller.captureAudio;
     _syncDefaultSelections();
     if (Platform.isWindows && !_useNativeWin) {
       // Only enumerate flutter_webrtc sources when native DXGI+NVENC pipeline is disabled.
@@ -468,6 +470,61 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
               ),
             ],
 
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                color: const Color(0x660D1533),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(
+                  color: _captureAudio
+                      ? AstraColors.emeraldSignal.withValues(alpha: 0.5)
+                      : AstraColors.borderSubtle,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    _captureAudio ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+                    size: 20,
+                    color: _captureAudio ? AstraColors.emeraldSignal : AstraColors.stardustMuted,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '同步共享游戏 / 系统音频',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: AstraColors.stardustPrimary,
+                          ),
+                        ),
+                        Text(
+                          Platform.isIOS
+                              ? '通过 ReplayKit 内部音频轨与画面同步推送（不包含麦克风）'
+                              : (Platform.isAndroid
+                                  ? '通过 AudioPlaybackCapture 内录游戏音频并硬件编码同步推送'
+                                  : '通过 Windows WASAPI Loopback 捕获 48kHz 立体声游戏音频'),
+                          style: const TextStyle(
+                            fontSize: 11.2,
+                            color: AstraColors.stardustSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Switch(
+                    value: _captureAudio,
+                    activeThumbColor: AstraColors.emeraldSignal,
+                    onChanged: (v) => setState(() => _captureAudio = v),
+                  ),
+                ],
+              ),
+            ),
+
             const SizedBox(height: 18),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
@@ -487,6 +544,7 @@ class _BroadcastPickerContentState extends State<_BroadcastPickerContent> {
                       windowsSource: _selectedWinSource,
                       desktopSource: _selectedDesktopSource,
                       forceUseNativeWindows: activeNative,
+                      withAudio: _captureAudio,
                     );
                   },
                 ),

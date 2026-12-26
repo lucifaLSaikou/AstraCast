@@ -77,42 +77,50 @@ type StreamInfo struct {
 
 // DuelSongInfo describes the currently detected or selected AstroDX chart in a Duel room.
 type DuelSongInfo struct {
-	ChartID     string `json:"chartId,omitempty"`
-	ChartType   string `json:"chartType,omitempty"` // DX | ST | CUSTOM
-	Title       string `json:"title"`
-	Artist      string `json:"artist,omitempty"`
-	Difficulty  string `json:"difficulty,omitempty"` // Basic | Advanced | Expert | Master | Re:Master
-	Level       string `json:"level,omitempty"`      // 14.6 | 13+
-	Charter     string `json:"charter,omitempty"`
-	BPM         string `json:"bpm,omitempty"`
-	CoverURL    string `json:"coverUrl,omitempty"`
-	DetectedBy  string `json:"detectedBy,omitempty"`
-	UpdatedAtMs int64  `json:"updatedAtMs,omitempty"`
+	ChartID     string            `json:"chartId,omitempty"`
+	ChartType   string            `json:"chartType,omitempty"` // DX | ST | CUSTOM
+	Title       string            `json:"title"`
+	Artist      string            `json:"artist,omitempty"`
+	Difficulty  string            `json:"difficulty,omitempty"` // Basic | Advanced | Expert | Master | Re:Master
+	Level       string            `json:"level,omitempty"`      // 14.6 | 13+
+	Levels      map[string]string `json:"levels,omitempty"`     // all chart difficulty constants
+	Charters    map[string]string `json:"charters,omitempty"`   // per-difficulty charter names
+	Charter     string            `json:"charter,omitempty"`
+	BPM         string            `json:"bpm,omitempty"`
+	CoverURL    string            `json:"coverUrl,omitempty"`
+	DetectedBy  string            `json:"detectedBy,omitempty"`
+	UpdatedAtMs int64             `json:"updatedAtMs,omitempty"`
 }
 
-// DuelPlayerLive captures a player's live gameplay achievement, screen phase, and sync offset.
+// DuelPlayerLive captures a player's live gameplay achievement, difficulty, screen phase, and sync offset.
 type DuelPlayerLive struct {
 	StreamID     string  `json:"streamId"`
 	PlayerName   string  `json:"playerName"`
 	Rate         float64 `json:"rate"`
 	DeltaFrom101 float64 `json:"deltaFrom101"`
 	DelayMs      int     `json:"delayMs"`
+	Difficulty   string  `json:"difficulty,omitempty"`   // per-player difficulty (supports >2 players on different diffs)
+	Level        string  `json:"level,omitempty"`        // per-player chart constant e.g. 14.4
+	ChartType    string  `json:"chartType,omitempty"`    // DX | ST | CUSTOM
 	ScreenState  string  `json:"screenState,omitempty"`  // IDLE | INTRO | PLAYING | RESULT
 	StreamStatus string  `json:"streamStatus,omitempty"` // OK | RECONNECTING | SCORE_LOST | VIDEO_FROZEN | VIDEO_LOST
 	PlayStartMs  int64   `json:"playStartMs,omitempty"`
 	UpdatedAtMs  int64   `json:"updatedAtMs,omitempty"`
 }
 
-// DuelNoticePayload delivers stage action alerts to players via WebSocket and native notifications.
+// DuelNoticePayload delivers stage action alerts to players via WebSocket and native OS notifications.
 type DuelNoticePayload struct {
-	Stage          string `json:"stage"` // READY_TO_START | PLAYER_SETTLED | RESULTS_READY | NEXT_ROUND_READY | STREAM_STALLED
-	Title          string `json:"title"`
-	Body           string `json:"body"`
-	TargetPeerID   string `json:"targetPeerId,omitempty"`
-	TargetStreamID string `json:"targetStreamId,omitempty"`
-	RoundNumber    int    `json:"roundNumber,omitempty"`
-	AlsoChat       bool   `json:"alsoChat,omitempty"`
-	TimestampMs    int64  `json:"timestampMs,omitempty"`
+	NoticeID         string   `json:"noticeId,omitempty"`
+	Stage            string   `json:"stage"` // READY_TO_START | PLAYER_SETTLED | RESULTS_READY | NEXT_ROUND_READY | STREAM_STALLED
+	Title            string   `json:"title"`
+	Body             string   `json:"body"`
+	TargetPeerID     string   `json:"targetPeerId,omitempty"`
+	TargetStreamID   string   `json:"targetStreamId,omitempty"`
+	ExcludeStreamIDs []string `json:"excludeStreamIds,omitempty"`
+	RoundNumber      int      `json:"roundNumber,omitempty"`
+	AlsoChat         bool     `json:"alsoChat,omitempty"`
+	ChatOnly         bool     `json:"chatOnly,omitempty"`
+	TimestampMs      int64    `json:"timestampMs,omitempty"`
 }
 
 // DuelPlayerResult stores the parsed AstroDX settlement screen metrics for final ranking.
@@ -120,6 +128,8 @@ type DuelPlayerResult struct {
 	StreamID    string  `json:"streamId"`
 	PeerID      string  `json:"peerId,omitempty"`
 	PlayerName  string  `json:"playerName"`
+	Difficulty  string  `json:"difficulty,omitempty"`
+	Level       string  `json:"level,omitempty"`
 	Achievement float64 `json:"achievement"`
 	Rank        string  `json:"rank"`
 	Critical    int     `json:"critical"`

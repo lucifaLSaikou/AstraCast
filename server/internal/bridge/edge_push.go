@@ -20,11 +20,13 @@ import (
 
 	"astracast-core/internal/ingest"
 	"astracast-core/internal/protocol"
+	"astracast-core/internal/sfu"
 )
 
 type bridgeCommand struct {
 	Cmd        string                     `json:"cmd"` // start | answer | ice | keyframe | stop
 	IceServers []protocol.IceServerConfig `json:"iceServers,omitempty"`
+	HasAudio   bool                       `json:"hasAudio,omitempty"`
 	SDP        string                     `json:"sdp,omitempty"`
 	Candidate  *protocol.ICECandidateInit `json:"candidate,omitempty"`
 }
@@ -152,6 +154,38 @@ func RunEdgePush() error {
 				continue
 			}
 
+			var (
+				audioTrack *webrtc.TrackLocalStaticSample
+				pcmEnc     *sfu.PCMOpusEncoder
+				audioMu    sync.Mutex
+			)
+			if cmd.HasAudio {
+				at, aErr := webrtc.NewTrackLocalStaticSample(
+					webrtc.RTPCodecCapability{
+						MimeType:    webrtc.MimeTypeOpus,
+						ClockRate:   sfu.OpusSampleRate,
+						Channels:    sfu.OpusChannels,
+						SDPFmtpLine: "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1",
+					},
+					"audio-edge",
+					"astracast-edge",
+				)
+				if aErr == nil {
+					if aSender, sErr := pc.AddTrack(at); sErr == nil {
+						audioTrack = at
+						pcmEnc, _ = sfu.NewPCMOpusEncoder()
+						go func(s *webrtc.RTPSender) {
+							buf := make([]byte, 1500)
+							for {
+								if _, _, rerr := s.Read(buf); rerr != nil {
+									return
+								}
+							}
+						}(aSender)
+					}
+				}
+			}
+
 			tokenBytes := make([]byte, 16)
 			_, _ = rand.Read(tokenBytes)
 			token := hex.EncodeToString(tokenBytes)
@@ -160,6 +194,31 @@ func RunEdgePush() error {
 				StreamID: "edge",
 				Token:    token,
 				OnFrame: func(frame ingest.EncodedFrame) {
+					if frame.IsAudio() {
+						if audioTrack == nil {
+							return
+						}
+						if frame.CodecID == ingest.CodecOpus {
+							dur := frame.Duration
+							if dur <= 0 {
+								dur = sfu.OpusFrameDuration
+							}
+							audioMu.Lock()
+							_ = audioTrack.WriteSample(media.Sample{Data: frame.Data, Duration: dur})
+							audioMu.Unlock()
+						} else if frame.CodecID == ingest.CodecPCM16 && pcmEnc != nil {
+							pkts, pErr := pcmEnc.FeedPCM16LE(frame.Data)
+							if pErr == nil {
+								audioMu.Lock()
+								for _, pkt := range pkts {
+									_ = audioTrack.WriteSample(media.Sample{Data: pkt, Duration: sfu.OpusFrameDuration})
+								}
+								audioMu.Unlock()
+							}
+						}
+						return
+					}
+
 					cfgMu.Lock()
 					if frame.IsConfig {
 						cachedCfg = append(cachedCfg[:0], frame.Data...)

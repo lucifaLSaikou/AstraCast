@@ -11,6 +11,8 @@ namespace {
 constexpr uint32_t kFrameMagic = 0x41535452; // "ASTR"
 constexpr uint8_t kFlagKeyframe = 1 << 0;
 constexpr uint8_t kFlagCodecConfig = 1 << 1;
+constexpr uint8_t kFlagAudio = 1 << 2;
+constexpr uint8_t kCodecPcm16 = 3;
 
 bool SendAll(SOCKET s, const uint8_t* data, size_t len) {
     size_t sent = 0;
@@ -112,10 +114,39 @@ bool TcpIngestSender::SendFrame(const EncodedPacket& pkt, std::string& errOut) {
     std::memcpy(hdr + 8, &len, 4);
     std::memcpy(hdr + 12, &dur, 4);
 
+    std::lock_guard<std::mutex> lk(sendMu_);
     SOCKET s = static_cast<SOCKET>(sock_);
+    if (sock_ == ~static_cast<uintptr_t>(0)) {
+        errOut = "ingest socket not connected";
+        return false;
+    }
     if (!SendAll(s, hdr, sizeof(hdr)) || !SendAll(s, pkt.data.data(), pkt.data.size())) {
         errOut = "ingest socket write failed";
-        Close();
+        closesocket(s);
+        sock_ = ~static_cast<uintptr_t>(0);
+        return false;
+    }
+    return true;
+}
+
+bool TcpIngestSender::SendAudioPcm16(const uint8_t* data, size_t len, uint32_t durationUs) {
+    if (!data || len == 0) return true;
+    uint8_t hdr[16]{};
+    uint32_t magic = kFrameMagic;
+    uint32_t payloadLen = static_cast<uint32_t>(len);
+
+    std::memcpy(hdr + 0, &magic, 4);
+    hdr[4] = kFlagAudio;
+    hdr[5] = kCodecPcm16;
+    std::memcpy(hdr + 8, &payloadLen, 4);
+    std::memcpy(hdr + 12, &durationUs, 4);
+
+    std::lock_guard<std::mutex> lk(sendMu_);
+    if (sock_ == ~static_cast<uintptr_t>(0)) return false;
+    SOCKET s = static_cast<SOCKET>(sock_);
+    if (!SendAll(s, hdr, sizeof(hdr)) || !SendAll(s, data, len)) {
+        closesocket(s);
+        sock_ = ~static_cast<uintptr_t>(0);
         return false;
     }
     return true;
@@ -162,7 +193,8 @@ void TcpIngestSender::PollControl(
 }
 
 void TcpIngestSender::Close() {
-    if (IsConnected()) {
+    std::lock_guard<std::mutex> lk(sendMu_);
+    if (sock_ != ~static_cast<uintptr_t>(0)) {
         closesocket(static_cast<SOCKET>(sock_));
         sock_ = ~static_cast<uintptr_t>(0);
     }

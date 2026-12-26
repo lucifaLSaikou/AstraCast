@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace astracast {
@@ -65,14 +67,32 @@ public:
 
     bool Connect(const std::string& host, int port, const std::string& token, std::string& errOut);
     bool SendFrame(const EncodedPacket& pkt, std::string& errOut);
+    bool SendAudioPcm16(const uint8_t* data, size_t len, uint32_t durationUs);
     // Polls reverse control bytes ('K' keyframe, 'B' bitrate) without blocking.
     void PollControl(const std::function<void()>& onKeyframe, const std::function<void(uint32_t)>& onBitrate);
     void Close();
     bool IsConnected() const;
 
 private:
+    std::mutex sendMu_;
     uintptr_t sock_ = ~static_cast<uintptr_t>(0);
     bool wsaInit_ = false;
+};
+
+class WasapiLoopbackCapturer {
+public:
+    WasapiLoopbackCapturer();
+    ~WasapiLoopbackCapturer();
+
+    bool Start(const std::function<void(const uint8_t* data, size_t len, uint32_t durationUs)>& onPcmFrame, std::string& errOut);
+    void Stop();
+
+private:
+    void CaptureLoop();
+
+    std::atomic<bool> stopFlag_{ false };
+    std::thread worker_;
+    std::function<void(const uint8_t*, size_t, uint32_t)> onPcmFrame_;
 };
 
 // Shared BGRA -> NV12 conversion + bilinear resize helper (fast fixed-point integer path).

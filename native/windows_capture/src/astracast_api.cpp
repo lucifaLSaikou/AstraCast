@@ -116,6 +116,7 @@ private:
         }
 
         TcpIngestSender sender;
+        WasapiLoopbackCapturer audioCapturer;
         bool hasIngest = (cfg_.ingestHost[0] != '\0' && cfg_.ingestPort > 0);
         if (hasIngest) {
             if (!sender.Connect(cfg_.ingestHost, cfg_.ingestPort, cfg_.ingestToken, err)) {
@@ -125,6 +126,15 @@ private:
                 if (mmcssHandle) AvRevertMmThreadCharacteristics(mmcssHandle);
                 if (SUCCEEDED(comHr)) CoUninitialize();
                 return;
+            }
+            if (cfg_.captureAudio != 0) {
+                std::string audioErr;
+                audioCapturer.Start(
+                    [&sender](const uint8_t* data, size_t len, uint32_t durationUs) {
+                        sender.SendAudioPcm16(data, len, durationUs);
+                    },
+                    audioErr
+                );
             }
         }
 
@@ -239,6 +249,7 @@ private:
             }
         }
 
+        audioCapturer.Stop();
         sender.Close();
         encoder.Shutdown();
         capturer->Shutdown();

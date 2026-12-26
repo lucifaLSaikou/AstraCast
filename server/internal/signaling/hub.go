@@ -122,6 +122,18 @@ func cloneDuelState(src *protocol.DuelState) *protocol.DuelState {
 	cp := *src
 	if src.Song != nil {
 		s := *src.Song
+		if src.Song.Levels != nil {
+			s.Levels = make(map[string]string, len(src.Song.Levels))
+			for k, v := range src.Song.Levels {
+				s.Levels[k] = v
+			}
+		}
+		if src.Song.Charters != nil {
+			s.Charters = make(map[string]string, len(src.Song.Charters))
+			for k, v := range src.Song.Charters {
+				s.Charters[k] = v
+			}
+		}
 		cp.Song = &s
 	}
 	cp.LivePlayers = make(map[string]protocol.DuelPlayerLive, len(src.LivePlayers))
@@ -634,6 +646,13 @@ func (h *Hub) handlePublishStart(p *peerConn, reqID string, raw json.RawMessage)
 	sfuStream.SetAudioReadyCallback(func(mime string) {
 		h.updateStreamAudio(roomCode, streamID, mime)
 	})
+	if mode == "native_ingest" && req.HasAudio {
+		if err := sfuStream.EnableNativeAudio(); err != nil {
+			log.Printf("[hub] stream %s EnableNativeAudio warning: %v", streamID, err)
+		} else if req.AudioCodec == "" {
+			req.AudioCodec = "audio/opus"
+		}
+	}
 	// Pre-arm zero-copy compressed delay ring buffer for AstroDX Duel rooms so auto-sync works instantaneously.
 	h.mu.RLock()
 	isDuelRoom := r != nil && r.astrodxDuel
@@ -1081,6 +1100,9 @@ func (h *Hub) handleDuelNotice(p *peerConn, reqID string, raw json.RawMessage) {
 	if req.TimestampMs == 0 {
 		req.TimestampMs = time.Now().UnixMilli()
 	}
+	if strings.TrimSpace(req.NoticeID) == "" {
+		req.NoticeID = "ntc_" + randomHex(6)
+	}
 
 	h.mu.Lock()
 	roomCode := p.roomCode
@@ -1092,6 +1114,19 @@ func (h *Hub) handleDuelNotice(p *peerConn, reqID string, raw json.RawMessage) {
 	}
 	if req.RoundNumber == 0 && r.duel != nil {
 		req.RoundNumber = r.duel.RoundNumber
+	}
+
+	excludedStreams := make(map[string]bool, len(req.ExcludeStreamIDs))
+	excludedPeers := make(map[string]bool)
+	for _, sid := range req.ExcludeStreamIDs {
+		sid = strings.TrimSpace(sid)
+		if sid == "" {
+			continue
+		}
+		excludedStreams[sid] = true
+		if st, exists := r.streams[sid]; exists {
+			excludedPeers[st.info.PublisherID] = true
+		}
 	}
 
 	playingPeers := make(map[string]bool)
@@ -1110,11 +1145,12 @@ func (h *Hub) handleDuelNotice(p *peerConn, reqID string, raw json.RawMessage) {
 	var ingestTargets []*ingest.Session
 	seenSess := make(map[*ingest.Session]bool)
 
-	addIngestIfIOS := func(st *activeStream) {
+	addIngestIfMobile := func(st *activeStream) {
 		if st == nil || st.ingestSess == nil || !st.ingestSess.IsConnected() {
 			return
 		}
-		if strings.ToLower(st.info.PublisherPlat) != "ios" {
+		plat := strings.ToLower(st.info.PublisherPlat)
+		if plat != "ios" && plat != "android" {
 			return
 		}
 		if seenSess[st.ingestSess] {
@@ -1124,45 +1160,47 @@ func (h *Hub) handleDuelNotice(p *peerConn, reqID string, raw json.RawMessage) {
 		ingestTargets = append(ingestTargets, st.ingestSess)
 	}
 
-	if hasExplicitTarget {
-		targetPeerID := req.TargetPeerID
-		if req.TargetStreamID != "" {
-			if st, exists := r.streams[req.TargetStreamID]; exists {
-				if targetPeerID == "" {
-					targetPeerID = st.info.PublisherID
+	if !req.ChatOnly {
+		if hasExplicitTarget {
+			targetPeerID := req.TargetPeerID
+			if req.TargetStreamID != "" {
+				if st, exists := r.streams[req.TargetStreamID]; exists {
+					if targetPeerID == "" {
+						targetPeerID = st.info.PublisherID
+					}
+					addIngestIfMobile(st)
 				}
-				addIngestIfIOS(st)
 			}
-		}
-		if targetPeerID != "" {
-			if m, exists := r.members[targetPeerID]; exists {
+			if targetPeerID != "" {
+				if m, exists := r.members[targetPeerID]; exists {
+					wsTargets = append(wsTargets, m)
+				}
+				for _, st := range r.streams {
+					if st.info.PublisherID == targetPeerID {
+						addIngestIfMobile(st)
+					}
+				}
+			}
+		} else {
+			skipPlaying := req.Stage != "STREAM_STALLED"
+			for id, m := range r.members {
+				if (skipPlaying && playingPeers[id]) || excludedPeers[id] {
+					continue
+				}
 				wsTargets = append(wsTargets, m)
 			}
-			for _, st := range r.streams {
-				if st.info.PublisherID == targetPeerID {
-					addIngestIfIOS(st)
+			for sid, st := range r.streams {
+				if (skipPlaying && playingPeers[st.info.PublisherID]) || excludedStreams[sid] || excludedPeers[st.info.PublisherID] {
+					continue
 				}
+				addIngestIfMobile(st)
 			}
-		}
-	} else {
-		skipPlaying := req.Stage != "STREAM_STALLED"
-		for id, m := range r.members {
-			if skipPlaying && playingPeers[id] {
-				continue
-			}
-			wsTargets = append(wsTargets, m)
-		}
-		for _, st := range r.streams {
-			if skipPlaying && playingPeers[st.info.PublisherID] {
-				continue
-			}
-			addIngestIfIOS(st)
 		}
 	}
 
 	var chatMsg *protocol.ChatMessage
 	var allMembers []*peerConn
-	if req.AlsoChat {
+	if req.AlsoChat || req.ChatOnly {
 		chatText := req.Title
 		if req.Title != "" && req.Body != "" {
 			chatText = req.Title + " · " + req.Body
@@ -1197,11 +1235,12 @@ func (h *Hub) handleDuelNotice(p *peerConn, reqID string, raw json.RawMessage) {
 	}
 	for _, sess := range ingestTargets {
 		s := sess
+		nid := req.NoticeID
 		title := req.Title
 		body := req.Body
 		go func() {
-			if err := s.SendNotice(title, body); err != nil {
-				log.Printf("[hub] ios reverse notice failed on stream %s: %v", s.StreamID, err)
+			if err := s.SendNotice(nid, title, body); err != nil {
+				log.Printf("[hub] mobile reverse notice failed on stream %s: %v", s.StreamID, err)
 			}
 		}()
 	}
@@ -1213,13 +1252,14 @@ func (h *Hub) handleDuelNotice(p *peerConn, reqID string, raw json.RawMessage) {
 	if reqID != "" {
 		p.sendJSON("duel.notice.ack", reqID, map[string]any{
 			"ok":            true,
+			"noticeId":      req.NoticeID,
 			"stage":         req.Stage,
 			"wsTargets":     len(wsTargets),
 			"nativeTargets": len(ingestTargets),
 		})
 	}
-	log.Printf("[hub] duel.notice [%s] stage=%s targets(ws=%d,ios=%d) title=%q",
-		roomCode, req.Stage, len(wsTargets), len(ingestTargets), req.Title)
+	log.Printf("[hub] duel.notice [%s] id=%s stage=%s chatOnly=%v targets(ws=%d,mobile=%d) title=%q",
+		roomCode, req.NoticeID, req.Stage, req.ChatOnly, len(wsTargets), len(ingestTargets), req.Title)
 }
 
 func (h *Hub) handleWebRTCOffer(p *peerConn, reqID string, raw json.RawMessage) {

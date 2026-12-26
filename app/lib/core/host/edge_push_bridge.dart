@@ -32,6 +32,7 @@ class EdgePushBridge {
   Future<EdgePushReady> start({
     required String coreBinaryPath,
     required List<IceServerEntry> iceServers,
+    bool hasAudio = true,
   }) async {
     await stop();
 
@@ -100,6 +101,7 @@ class EdgePushBridge {
 
     _sendJson({
       'cmd': 'start',
+      'hasAudio': hasAudio,
       'iceServers': iceServers.map((e) => e.toRtcMap()).toList(),
     });
 
